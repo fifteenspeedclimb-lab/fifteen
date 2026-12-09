@@ -1,6 +1,6 @@
 import React from 'react';
 import { Shield, ShieldAlert, CheckCircle2, Lock, Scale, FileText, AlertTriangle } from 'lucide-react';
-import { Language, TRANSLATIONS } from '../utils/i18n';
+import { Language, TRANSLATIONS, pickLang } from '../utils/i18n';
 import { FifteenAppIcon } from './FifteenLogo';
 
 interface LegalModalProps {
@@ -22,11 +22,19 @@ export const LegalModal: React.FC<LegalModalProps> = ({ onClose, lang }) => {
               <h2 className="font-display font-black text-lg sm:text-xl text-slate-950 dark:text-white">
                 {t.legalTitle}
               </h2>
-              <span className="text-[11px] text-slate-500">Právní analýza a regulatorní rámec · Fifteen</span>
+              <span className="text-[11px] text-slate-500">
+                {pickLang(
+                  lang,
+                  'Právní analýza a regulatorní rámec · Fifteen',
+                  'Legal Analysis & Regulatory Framework · Fifteen',
+                  'Rechtsanalyse & Regulierungsrahmen · Fifteen'
+                )}
+              </span>
             </div>
           </div>
           <button
             onClick={onClose}
+            aria-label={pickLang(lang, 'Zavřít', 'Close', 'Schließen')}
             className="w-8 h-8 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-900 dark:hover:text-white"
           >
             ✕
@@ -36,9 +44,25 @@ export const LegalModal: React.FC<LegalModalProps> = ({ onClose, lang }) => {
         {/* Executive summary banner */}
         <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
           <p className="font-semibold text-slate-900 dark:text-white mb-1">
-            Právní audit pro aplikaci Fifteen (provoz v ČR a EU):
+            {pickLang(
+              lang,
+              'Právní audit pro aplikaci Fifteen (provoz v ČR a EU):',
+              'Legal Audit for the Fifteen App (EU & Global Operation):',
+              'Rechtsprüfung für die Fifteen-App (EU-Betrieb):'
+            )}
           </p>
-          Tato analýza shrnuje veškeré zákonné povinnosti vyplývající z <strong>GDPR (Nařízení EU 2016/679)</strong>, <strong>zákona č. 110/2019 Sb. o zpracování osobních údajů</strong>, směrnice <strong>ePrivacy</strong> a pravidel mezinárodní federace <strong>IFSC</strong> pro nahrávání sportovních videí a zpracování dat mládeže.
+          {pickLang(
+            lang,
+            <>
+              Tato analýza shrnuje veškeré zákonné povinnosti vyplývající z <strong>GDPR (Nařízení EU 2016/679)</strong>, <strong>zákona č. 110/2019 Sb. o zpracování osobních údajů</strong>, směrnice <strong>ePrivacy</strong> a pravidel mezinárodní federace <strong>IFSC</strong> pro nahrávání sportovních videí a zpracování dat mládeže.
+            </>,
+            <>
+              This summary outlines obligations under <strong>GDPR (EU Regulation 2016/679)</strong>, <strong>ePrivacy</strong> rules, and <strong>IFSC</strong> regulations regarding sports video capture and youth athlete data protection.
+            </>,
+            <>
+              Diese Übersicht fasst die Anforderungen gemäß <strong>DSGVO (EU-Verordnung 2016/679)</strong>, <strong>ePrivacy</strong>-Richtlinie und den Regeln der <strong>IFSC</strong> für Sportvideoaufnahmen und Jugenddaten zusammen.
+            </>
+          )}
         </div>
 
         {/* Section 1: Children & Minors U13/U15 */}
@@ -53,7 +77,18 @@ export const LegalModal: React.FC<LegalModalProps> = ({ onClose, lang }) => {
             {t.parentalConsentDesc}
           </p>
           <div className="pt-2 text-[11px] text-amber-900 dark:text-amber-300 font-medium">
-            ✓ <strong>Zavedené opatření v aplikaci Fifteen:</strong> U kategorií Děti U13 a U15 je vyžadováno zaškrtnutí rodičovského souhlasu. Videa dětí nejsou bez souhlasu rodičů sdílena na veřejných žebříčcích.
+            {pickLang(
+              lang,
+              <>
+                ✓ <strong>Zavedené opatření v aplikaci Fifteen:</strong> U kategorií Děti U13 a U15 je vyžadováno zaškrtnutí rodičovského souhlasu. Videa dětí nejsou bez souhlasu rodičů sdílena na veřejných žebříčcích.
+              </>,
+              <>
+                ✓ <strong>Implemented safeguard in Fifteen:</strong> Youth U13 &amp; U15 profiles require parental consent. Youth videos are never shared to public leaderboards without guardian approval.
+              </>,
+              <>
+                ✓ <strong>Schutzmaßnahme in Fifteen:</strong> Für U13 und U15 ist die Zustimmung der Eltern erforderlich. Videos von Jugendlichen werden ohne Einwilligung nicht öffentlich geteilt.
+              </>
+            )}
           </div>
         </div>
 
@@ -69,7 +104,18 @@ export const LegalModal: React.FC<LegalModalProps> = ({ onClose, lang }) => {
             {t.biometricsDesc}
           </p>
           <div className="pt-1 text-[11px] text-slate-500">
-            ✓ <strong>Zásada minimalizace údajů (čl. 5 GDPR):</strong> Zpracovává se pouze optická změna pixelů v zónách startu a cíle bez ukládání biometrických šablon obličeje.
+            {pickLang(
+              lang,
+              <>
+                ✓ <strong>Zásada minimalizace údajů (čl. 5 GDPR):</strong> Zpracovává se pouze optická změna pixelů v zónách startu a cíle bez ukládání biometrických šablon obličeje.
+              </>,
+              <>
+                ✓ <strong>Data minimization principle (Art. 5 GDPR):</strong> Only optical pose coordinates in start and finish zones are processed on-device without storing facial biometric templates.
+              </>,
+              <>
+                ✓ <strong>Datenminimierung (Art. 5 DSGVO):</strong> Es werden nur Bewegungskoordinaten in Start- und Zielzonen lokal verarbeitet, ohne Gesichtsbiometrie zu speichern.
+              </>
+            )}
           </div>
         </div>
 
@@ -85,7 +131,18 @@ export const LegalModal: React.FC<LegalModalProps> = ({ onClose, lang }) => {
             {t.cloudLegalDesc}
           </p>
           <div className="pt-1 text-[11px] text-slate-500">
-            ✓ <strong>OAuth 2.0 delegované úložiště:</strong> Uživatel je přímým vlastníkem svého Google Drive nebo OneDrive účtu. Aplikace Fifteen nevystupuje jako centrální datové úložiště videí.
+            {pickLang(
+              lang,
+              <>
+                ✓ <strong>Lokální úložiště a vlastní cloud:</strong> Videa jsou uložena přímo v paměti telefonu a uživatel je exportuje jen do vlastního úložiště. Aplikace Fifteen nevystupuje jako centrální server videí.
+              </>,
+              <>
+                ✓ <strong>On-device &amp; user-owned cloud:</strong> Videos stay locally on your phone and are only exported to your personal storage. Fifteen never acts as a central video server.
+              </>,
+              <>
+                ✓ <strong>Lokaler Speicher &amp; eigene Cloud:</strong> Videos bleiben lokal auf dem Gerät und werden nur auf Wunsch in die eigene Cloud exportiert. Fifteen betreibt keinen zentralen Videoserver.
+              </>
+            )}
           </div>
         </div>
 
@@ -94,11 +151,21 @@ export const LegalModal: React.FC<LegalModalProps> = ({ onClose, lang }) => {
           <div className="flex items-center gap-2">
             <CheckCircle2 className="w-5 h-5 text-purple-600 shrink-0" />
             <h3 className="font-display font-bold text-sm text-slate-950 dark:text-white">
-              Natáčení v prostorách lezeckých center
+              {pickLang(
+                lang,
+                'Natáčení v prostorách lezeckých center',
+                'Filming in Public Climbing Gyms',
+                'Filmen in Kletterhallen'
+              )}
             </h3>
           </div>
           <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
-            Při umístění mobilu nebo tabletu na lezeckou stěnu (např. Big Wall Praha, Vertikon Zlín, HUDY Brno) je nutné respektovat provozní řád lezeckého centra. Úhel kamery je doporučeno směřovat výhradně vzhůru na vlastní lezeckou dráhu 15 m (nebo 10 m), aby nedocházelo k natáčení nezúčastněných osob v hale.
+            {pickLang(
+              lang,
+              'Při umístění mobilu nebo tabletu na lezeckou stěnu (např. Big Wall Praha, Vertikon Zlín, HUDY Brno) je nutné respektovat provozní řád lezeckého centra. Úhel kamery je doporučeno směřovat výhradně vzhůru na vlastní lezeckou dráhu 15 m (nebo 10 m), aby nedocházelo k natáčení nezúčastněných osob v hale.',
+              'When setting up a phone or tablet on a tripod near a speed wall, always follow your climbing gym’s house rules. Aim the camera strictly upward along your 15m or 10m speed lane to avoid capturing bystanders.',
+              'Beim Aufstellen von Smartphone oder Tablet vor der Speed-Wand sind die Regeln der jeweiligen Kletterhalle zu beachten. Richten Sie die Kamera direkt auf Ihre 15m- bzw. 10m-Bahn aus, um Unbeteiligte nicht aufzunehmen.'
+            )}
           </p>
         </div>
 
@@ -120,7 +187,7 @@ export const LegalModal: React.FC<LegalModalProps> = ({ onClose, lang }) => {
             onClick={onClose}
             className="min-h-[44px] px-6 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition-all shadow-sm active:scale-95"
           >
-            Rozumím a souhlasím
+            {pickLang(lang, 'Rozumím a souhlasím', 'I understand & agree', 'Verstanden & akzeptiert')}
           </button>
         </div>
       </div>

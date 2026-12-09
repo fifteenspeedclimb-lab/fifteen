@@ -1,8 +1,16 @@
-import React, { useState } from 'react';
-import { Download, Trash2, Trophy, Sparkles, Video, Play, X, AlertTriangle } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Download, Trash2, Trophy, Sparkles, Video, Play, X, Share2 } from 'lucide-react';
 import { RouteCategory, SpeedRun } from '../types/climbing';
-import { deleteRun, removeRunVideo, clearAllRuns, clearDemoRuns } from '../utils/storage';
-import { Language, TRANSLATIONS } from '../utils/i18n';
+import { deleteRun, removeRunVideo, clearAllRuns, clearDemoRuns, isFullClimbRun } from '../utils/storage';
+import {
+  getVideoFromVault,
+  deleteVideoFromVault,
+  clearVideoVault,
+  markVideoDownloadedInVault,
+  getVaultRunIds,
+  StoredPhoneVideo,
+} from '../utils/videoVault';
+import { Language, TRANSLATIONS, pickLang } from '../utils/i18n';
 
 interface LogbookModalProps {
   runs: SpeedRun[];
@@ -29,8 +37,12 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
 }) => {
   const t = TRANSLATIONS[lang];
   const [categoryFilter, setCategoryFilter] = useState<'all' | RouteCategory>(currentCategory);
+  const [segmentFilter, setSegmentFilter] = useState<'all' | 'full' | 'segments'>('all');
   const [filterBeta, setFilterBeta] = useState<string>('all');
   const [activeVideoRun, setActiveVideoRun] = useState<SpeedRun | null>(null);
+  const [vaultVideo, setVaultVideo] = useState<StoredPhoneVideo | null>(null);
+  const [vaultObjectUrl, setVaultObjectUrl] = useState<string | null>(null);
+  const [vaultRunIds, setVaultRunIds] = useState<Set<string>>(new Set());
   const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
   const [confirmDeleteVideoId, setConfirmDeleteVideoId] = useState<string | null>(null);
   const [showConfirmClearAll, setShowConfirmClearAll] = useState<boolean>(false);
@@ -39,15 +51,118 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
     categoryFilter === 'all' ? true : r.routeCategory === categoryFilter
   );
 
-  const filteredRuns = categoryFilteredRuns.filter((r) =>
-    filterBeta === 'all' ? true : r.betaUsed === filterBeta
-  );
+  const filteredRuns = categoryFilteredRuns.filter((r) => {
+    const betaOk = filterBeta === 'all' ? true : r.betaUsed === filterBeta;
+    const segOk =
+      segmentFilter === 'all'
+        ? true
+        : segmentFilter === 'full'
+        ? isFullClimbRun(r)
+        : !isFullClimbRun(r);
+    return betaOk && segOk;
+  });
 
-  const validCategoryRuns = categoryFilteredRuns.filter((r) => !r.isFalseStart && r.totalTime > 0);
+  const validCategoryRuns = categoryFilteredRuns.filter(
+    (r) => !r.isFalseStart && r.totalTime > 0 && isFullClimbRun(r)
+  );
   const bestTime = validCategoryRuns.length > 0 ? Math.min(...validCategoryRuns.map((r) => r.totalTime)) : 0;
+
+  useEffect(() => {
+    void getVaultRunIds().then((ids) => setVaultRunIds(ids));
+  }, [runs]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let createdUrl: string | null = null;
+    if (!activeVideoRun) {
+      setVaultVideo(null);
+      setVaultObjectUrl(null);
+      return;
+    }
+    void getVideoFromVault(activeVideoRun.id).then((entry) => {
+      if (cancelled) return;
+      setVaultVideo(entry);
+      if (entry?.blob) {
+        createdUrl = URL.createObjectURL(entry.blob);
+        setVaultObjectUrl(createdUrl);
+      } else {
+        setVaultObjectUrl(null);
+      }
+    });
+    return () => {
+      cancelled = true;
+      if (createdUrl) {
+        setTimeout(() => URL.revokeObjectURL(createdUrl!), 5000);
+      }
+    };
+  }, [activeVideoRun]);
+
+  const handleDownloadFromLogbook = async () => {
+    if (!activeVideoRun) return;
+    if (vaultVideo?.blob) {
+      const url = URL.createObjectURL(vaultVideo.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = vaultVideo.filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        if (a.parentNode) a.parentNode.removeChild(a);
+      }, 1500);
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      void markVideoDownloadedInVault(activeVideoRun.id);
+      return;
+    }
+    if (activeVideoRun.videoUrl) {
+      const a = document.createElement('a');
+      a.href = activeVideoRun.videoUrl;
+      a.download = `fifteen_run_${activeVideoRun.totalTime.toFixed(3)}s.webm`;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        if (a.parentNode) a.parentNode.removeChild(a);
+      }, 1500);
+    }
+  };
+
+  const handleShareFromLogbook = async () => {
+    if (!activeVideoRun) return;
+    let blob = vaultVideo?.blob;
+    let filename = vaultVideo?.filename || `fifteen_run_${activeVideoRun.totalTime.toFixed(3)}s.webm`;
+    let mimeType = vaultVideo?.mimeType || 'video/webm';
+    if (!blob && activeVideoRun.videoUrl) {
+      try {
+        const resp = await fetch(activeVideoRun.videoUrl);
+        blob = await resp.blob();
+        mimeType = blob.type || mimeType;
+        const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
+        filename = `fifteen_run_${activeVideoRun.totalTime.toFixed(3)}s.${ext}`;
+      } catch {
+        return;
+      }
+    }
+    if (!blob) return;
+    const file = new File([blob], filename, { type: mimeType });
+    if (typeof navigator !== 'undefined' && navigator.canShare && navigator.canShare({ files: [file] })) {
+      try {
+        await navigator.share({
+          files: [file],
+          title: `Fifteen Speed Climbing - ${activeVideoRun.totalTime.toFixed(3)}s`,
+        });
+        void markVideoDownloadedInVault(activeVideoRun.id);
+        return;
+      } catch {
+        // cancelled
+      }
+    }
+    void handleDownloadFromLogbook();
+  };
 
   const confirmDeleteRun = (id: string) => {
     const updated = deleteRun(id);
+    void deleteVideoFromVault(id);
     onRunsChanged(updated);
     setDeletingRunId(null);
     if (activeVideoRun?.id === id) {
@@ -57,6 +172,7 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
 
   const handleClearAll = () => {
     const empty = clearAllRuns();
+    void clearVideoVault();
     onRunsChanged(empty);
     setShowConfirmClearAll(false);
   };
@@ -68,6 +184,7 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
 
   const confirmDeleteVideo = (id: string) => {
     const updated = removeRunVideo(id);
+    void deleteVideoFromVault(id);
     onRunsChanged(updated);
     setConfirmDeleteVideoId(null);
     if (activeVideoRun?.id === id) {
@@ -106,9 +223,9 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
 
   const categoryTitleLabel =
     categoryFilter === 'all'
-      ? 'Všechny kategorie'
+      ? pickLang(lang, 'Všechny kategorie', 'All Categories', 'Alle Kategorien')
       : categoryFilter === 'adults_15m'
-      ? '15m Dospělí'
+      ? pickLang(lang, '15m Dospělí', '15m Adults', '15m Erwachsene')
       : categoryFilter === 'youth_u15'
       ? '10m U15'
       : '10m U13';
@@ -120,10 +237,12 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
           <div>
             <h2 className="font-display font-black text-xl text-slate-950 dark:text-white flex items-center gap-2">
               <Trophy className="w-5 h-5 text-amber-500" />
-              <span>Deník časů Fifteen ({categoryTitleLabel})</span>
+              <span>{t.logbookBtn} ({categoryTitleLabel})</span>
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              {categoryFilteredRuns.length} zaznamenaných výlezů · Osobák: {bestTime > 0 ? `${bestTime.toFixed(3)}s` : '—'}
+              {categoryFilteredRuns.length}{' '}
+              {pickLang(lang, 'zaznamenaných výlezů', 'recorded runs', 'gespeicherte Läufe')} ·{' '}
+              {pickLang(lang, 'Osobák:', 'PB:', 'PB:')} {bestTime > 0 ? `${bestTime.toFixed(3)}s` : '—'}
             </p>
           </div>
 
@@ -142,6 +261,7 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
             </button>
             <button
               onClick={onClose}
+              aria-label={pickLang(lang, 'Zavřít', 'Close', 'Schließen')}
               className="w-8 h-8 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-900 dark:hover:text-white"
             >
               ✕
@@ -152,10 +272,10 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
         {/* Category Filter Tabs */}
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           {([
-            { id: 'adults_15m', label: '15m Dospělí' },
+            { id: 'adults_15m', label: pickLang(lang, '15m Dospělí', '15m Adults', '15m Erwachsene') },
             { id: 'youth_u15', label: '10m U15' },
             { id: 'youth_u13', label: '10m U13' },
-            { id: 'all', label: 'Všechny' },
+            { id: 'all', label: pickLang(lang, 'Všechny', 'All', 'Alle') },
           ] as const).map((cat) => {
             const count = cat.id === 'all' ? runs.length : runs.filter((r) => r.routeCategory === cat.id).length;
             return (
@@ -176,32 +296,64 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
           })}
         </div>
 
+        {/* Segment vs Full Climb Filter */}
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+          {([
+            { id: 'all', label: pickLang(lang, 'Všechny pokusy', 'All Attempts', 'Alle Versuche') },
+            { id: 'full', label: pickLang(lang, 'Celé cesty', 'Full Routes', 'Komplette Routen') },
+            { id: 'segments', label: pickLang(lang, 'Tréninkové úseky', 'Training Segments', 'Trainingsabschnitte') },
+          ] as const).map((seg) => (
+            <button
+              key={seg.id}
+              type="button"
+              onClick={() => setSegmentFilter(seg.id)}
+              className={`min-h-[36px] px-3 py-1 rounded-xl text-xs font-bold transition-colors shrink-0 border ${
+                segmentFilter === seg.id
+                  ? 'bg-red-600 text-white border-red-600'
+                  : 'bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800 hover:border-slate-400'
+              }`}
+            >
+              {seg.label}
+            </button>
+          ))}
+        </div>
+
         {/* Action Toolbar for Bulk Deletion and Data Management */}
         {runs.length > 0 && (
           <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs">
             <span className="text-slate-500 font-medium">
-              Zobrazeno {categoryFilteredRuns.length} z {runs.length} výlezů
+              {pickLang(
+                lang,
+                `Zobrazeno ${categoryFilteredRuns.length} z ${runs.length} výlezů`,
+                `Showing ${categoryFilteredRuns.length} of ${runs.length} runs`,
+                `Angezeigt ${categoryFilteredRuns.length} von ${runs.length} Läufen`
+              )}
             </span>
 
             <div>
               {showConfirmClearAll ? (
               <div className="flex items-center gap-1.5 p-1 bg-red-100 dark:bg-red-950/60 rounded-xl border border-red-300 dark:border-red-900">
                 <span className="text-[11px] text-red-700 dark:text-red-300 font-bold px-1">
-                  Smazat všech {runs.length} časů?
+                  {pickLang(
+                    lang,
+                    `Smazat všech ${runs.length} časů?`,
+                    `Delete all ${runs.length} times?`,
+                    `Alle ${runs.length} Zeiten löschen?`
+                  )}
                 </span>
                 <button
                   type="button"
                   onClick={handleClearAll}
                   className="px-2.5 py-1 bg-red-600 text-white rounded-lg text-[10px] font-bold hover:bg-red-700 shadow-sm"
                 >
-                  Ano, smazat
+                  {pickLang(lang, 'Ano, smazat', 'Yes, delete', 'Ja, löschen')}
                 </button>
                 <button
                   type="button"
                   onClick={() => setShowConfirmClearAll(false)}
                   className="px-2 py-1 bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-lg text-[10px]"
                 >
-                  Ne
+                  {pickLang(lang, 'Ne', 'No', 'Nein')}
                 </button>
               </div>
             ) : (
@@ -212,7 +364,7 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
                 className="px-3 py-1.5 rounded-xl border border-red-200 dark:border-red-900/60 text-red-600 dark:text-red-400 font-bold hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors flex items-center gap-1 disabled:opacity-40"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>Smazat všechny výkony</span>
+                <span>{pickLang(lang, 'Smazat všechny výkony', 'Delete All Times', 'Alle Zeiten löschen')}</span>
               </button>
             )}
           </div>
@@ -224,10 +376,16 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
           <div className="p-4 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-2">
             <div className="flex items-center justify-between text-xs font-bold">
               <span>
-                Vývoj rychlosti ({categoryFilter === 'adults_15m' ? '15 m' : categoryFilter === 'all' ? 'všechny tratě' : '10 m'})
+                {pickLang(lang, 'Vývoj rychlosti', 'Speed Progression', 'Tempoverlauf')} (
+                {categoryFilter === 'adults_15m'
+                  ? '15 m'
+                  : categoryFilter === 'all'
+                  ? pickLang(lang, 'všechny tratě', 'all routes', 'alle Routen')
+                  : '10 m'}
+                )
               </span>
               <span className="text-emerald-600 dark:text-emerald-400 font-mono">
-                Rekord: {minTime.toFixed(3)}s
+                {pickLang(lang, 'Rekord:', 'Best:', 'Rekord:')} {minTime.toFixed(3)}s
               </span>
             </div>
 
@@ -271,9 +429,14 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
           {filteredRuns.length === 0 ? (
             <div className="p-8 text-center rounded-2xl border border-dashed border-slate-300 dark:border-slate-800 text-slate-400">
               <Trophy className="w-8 h-8 mx-auto mb-2 opacity-40 text-amber-500" />
-              <p className="text-xs font-bold">Žádné zaznamenané časy</p>
+              <p className="text-xs font-bold">{pickLang(lang, 'Žádné zaznamenané časy', 'No recorded times', 'Keine gespeicherten Zeiten')}</p>
               <p className="text-[11px] text-slate-500 mt-1">
-                Spusťte měření na stěně pro záznam vašeho prvního oficiálního času.
+                {pickLang(
+                  lang,
+                  'Spusťte měření na stěně pro záznam vašeho prvního oficiálního času.',
+                  'Start a timer run on the wall to record your first official time.',
+                  'Starte eine Messung an der Wand, um deine erste offizielle Zeit zu speichern.'
+                )}
               </p>
             </div>
           ) : (
@@ -294,15 +457,20 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
                     )}
                     {run.isPersonalBest && (
                       <span className="px-2 py-0.5 text-[10px] font-black bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 rounded-md">
-                        PR
+                        {isFullClimbRun(run) ? 'PR' : pickLang(lang, 'PB úseku', 'Segment PB', 'Sektor-PB')}
                       </span>
                     )}
-                    {run.videoUrl && (
+                    {!isFullClimbRun(run) && run.segmentLabel && (
+                      <span className="text-[11px] font-bold text-blue-600 dark:text-blue-400">
+                        {run.segmentLabel}
+                      </span>
+                    )}
+                    {(run.videoUrl || vaultRunIds.has(run.id)) && (
                       <button
                         type="button"
                         onClick={() => setActiveVideoRun(run)}
                         className="px-2 py-0.5 text-[10px] font-bold bg-red-100 hover:bg-red-200 text-red-800 dark:bg-red-950 dark:hover:bg-red-900 dark:text-red-300 rounded-md flex items-center gap-1 transition-colors"
-                        title="Přehrát nebo spravovat video výlezu"
+                        title={pickLang(lang, 'Přehrát nebo uložit video výlezu do telefonu', 'Play or save climb video to phone', 'Video abspielen oder auf Handy speichern')}
                       >
                         <Play className="w-2.5 h-2.5 fill-current text-red-600" />
                         <span>Video</span>
@@ -310,10 +478,15 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
                     )}
                   </div>
                   <div className="text-[11px] text-slate-500 mt-0.5">
-                    {new Date(run.date).toLocaleDateString()} · {getCategoryShortLabel(run.routeCategory)} · {run.climberName || 'Lezec'} · {run.gym}
+                    {new Date(run.date).toLocaleDateString()} · {getCategoryShortLabel(run.routeCategory)} · {run.climberName || pickLang(lang, 'Lezec', 'Climber', 'Kletterer')} · {run.gym}
                   </div>
-                  <div className="font-mono text-[10px] text-slate-400 mt-1">
-                    {run.routeCategory === 'adults_15m'
+                  <div className="font-mono text-[10px] text-slate-400 mt-1 tabular-nums">
+                    {!isFullClimbRun(run) && run.segmentId !== '0_10'
+                      ? `${pickLang(lang, 'Úsek:', 'Segment:', 'Abschnitt:')} ${run.segmentLabel || run.segmentId}`
+                      : ((run.routeCategory !== 'adults_15m' && run.splits.split2 === 0) ||
+                          run.segmentId === '0_10')
+                      ? `0–5m: ${run.splits.split1.toFixed(2)}s · 5–10m: ${run.splits.split3.toFixed(2)}s`
+                      : run.routeCategory === 'adults_15m'
                       ? `0–5m: ${run.splits.split1.toFixed(2)}s · 5–10m: ${run.splits.split2.toFixed(2)}s · 10–15m: ${run.splits.split3.toFixed(2)}s`
                       : `0–3.3m: ${run.splits.split1.toFixed(2)}s · 3.3–6.6m: ${run.splits.split2.toFixed(2)}s · 6.6–10m: ${run.splits.split3.toFixed(2)}s`}
                   </div>
@@ -328,27 +501,27 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
                   className="min-h-[36px] px-3 py-1.5 rounded-xl bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 text-xs font-bold flex items-center gap-1"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  <span>Rozbor</span>
+                  <span>{pickLang(lang, 'Rozbor', 'Analysis', 'Analyse')}</span>
                 </button>
 
                 {deletingRunId === run.id ? (
                   <div className="flex items-center gap-1 bg-red-50 dark:bg-red-950/60 p-1 rounded-xl border border-red-200 dark:border-red-900">
                     <span className="text-[10px] text-red-600 dark:text-red-400 font-bold px-1">
-                      Smazat?
+                      {pickLang(lang, 'Smazat?', 'Delete?', 'Löschen?')}
                     </span>
                     <button
                       type="button"
                       onClick={() => confirmDeleteRun(run.id)}
                       className="px-2 py-0.5 bg-red-600 text-white rounded text-[10px] font-bold hover:bg-red-700"
                     >
-                      Ano
+                      {pickLang(lang, 'Ano', 'Yes', 'Ja')}
                     </button>
                     <button
                       type="button"
                       onClick={() => setDeletingRunId(null)}
                       className="px-2 py-0.5 bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300 rounded text-[10px]"
                     >
-                      Ne
+                      {pickLang(lang, 'Ne', 'No', 'Nein')}
                     </button>
                   </div>
                 ) : (
@@ -356,7 +529,7 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
                     type="button"
                     onClick={() => setDeletingRunId(run.id)}
                     className="w-8 h-8 rounded-xl flex items-center justify-center text-slate-400 hover:text-red-600"
-                    title="Smazat záznam"
+                    title={pickLang(lang, 'Smazat záznam', 'Delete entry', 'Eintrag löschen')}
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
@@ -368,15 +541,20 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
       </div>
 
       {/* Floating Video Preview & Management Modal */}
-      {activeVideoRun && activeVideoRun.videoUrl && (
+      {activeVideoRun && (vaultObjectUrl || activeVideoRun.videoUrl) && (
         <div className="fixed inset-0 z-60 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in">
           <div className="bg-slate-950 border border-slate-800 rounded-3xl max-w-lg w-full p-4 sm:p-5 text-white space-y-3.5 shadow-2xl">
             <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <Video className="w-4 h-4 text-red-500" />
-                <span className="font-bold text-sm">
-                  Záznam {activeVideoRun.totalTime.toFixed(3)}s · {activeVideoRun.gym}
-                </span>
+              <div>
+                <div className="flex items-center gap-2">
+                  <Video className="w-4 h-4 text-red-500" />
+                  <span className="font-bold text-sm">
+                    {pickLang(lang, 'Záznam', 'Clip', 'Aufnahme')} {activeVideoRun.totalTime.toFixed(3)}s · {activeVideoRun.gym || activeVideoRun.climberName}
+                  </span>
+                </div>
+                <div className="text-[10px] text-emerald-400 font-medium mt-0.5">
+                  📱 {pickLang(lang, 'Uloženo lokálně v paměti telefonu (neodesílá se na server)', 'Stored locally on device (never uploaded)', 'Lokal auf dem Gerät gespeichert (kein Server-Upload)')}
+                </div>
               </div>
               <button
                 type="button"
@@ -389,7 +567,7 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
 
             <div className="relative aspect-video rounded-2xl overflow-hidden bg-black border border-slate-800">
               <video
-                src={activeVideoRun.videoUrl}
+                src={vaultObjectUrl || activeVideoRun.videoUrl}
                 controls
                 autoPlay
                 playsInline
@@ -398,31 +576,45 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
-              <a
-                href={activeVideoRun.videoUrl}
-                download={`fifteen_run_${activeVideoRun.totalTime.toFixed(3)}s.webm`}
-                className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white font-bold flex items-center gap-1.5 transition-colors"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Stáhnout do zařízení</span>
-              </a>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleDownloadFromLogbook()}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1.5 transition-colors"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{pickLang(lang, 'Uložit do telefonu', 'Save to Phone', 'Auf Handy speichern')}</span>
+                </button>
+                {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                  <button
+                    type="button"
+                    onClick={() => void handleShareFromLogbook()}
+                    className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold flex items-center gap-1.5 transition-colors"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    <span>{pickLang(lang, 'Do Galerie / Sdílet', 'Gallery / Share', 'Galerie / Teilen')}</span>
+                  </button>
+                )}
+              </div>
 
               {confirmDeleteVideoId === activeVideoRun.id ? (
                 <div className="flex items-center gap-1.5 p-1 bg-red-950/70 rounded-xl border border-red-900">
-                  <span className="text-[11px] text-red-300 px-1 font-bold">Opravdu smazat?</span>
+                  <span className="text-[11px] text-red-300 px-1 font-bold">
+                    {pickLang(lang, 'Opravdu smazat?', 'Delete video?', 'Wirklich löschen?')}
+                  </span>
                   <button
                     type="button"
                     onClick={() => confirmDeleteVideo(activeVideoRun.id)}
                     className="px-2.5 py-1 bg-red-600 hover:bg-red-700 text-white rounded-lg text-[11px] font-bold"
                   >
-                    Ano, smazat
+                    {pickLang(lang, 'Ano, smazat', 'Yes, delete', 'Ja, löschen')}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmDeleteVideoId(null)}
                     className="px-2 py-1 bg-slate-800 text-slate-300 hover:bg-slate-700 rounded-lg text-[11px]"
                   >
-                    Zrušit
+                    {pickLang(lang, 'Zrušit', 'Cancel', 'Abbrechen')}
                   </button>
                 </div>
               ) : (
@@ -432,7 +624,7 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
                   className="px-3 py-1.5 rounded-xl bg-red-950/50 hover:bg-red-900/60 text-red-400 font-bold flex items-center gap-1.5 transition-colors border border-red-900/50"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
-                  <span>Smazat video</span>
+                  <span>{pickLang(lang, 'Smazat video', 'Delete Video', 'Video löschen')}</span>
                 </button>
               )}
             </div>

@@ -16,8 +16,8 @@ import {
   Clock,
   AlertTriangle
 } from 'lucide-react';
-import { getUserProfile, getStoredRuns, saveRun, deleteRun, clearDemoRuns, clearAllRuns, getBestTimeForCategory, UserProfile } from '../utils/storage';
-import { Language, TRANSLATIONS } from '../utils/i18n';
+import { getUserProfile, getStoredRuns, saveRun, deleteRun, clearDemoRuns, clearAllRuns, getBestTimeForCategory, isFullClimbRun, UserProfile } from '../utils/storage';
+import { Language, TRANSLATIONS, pickLang } from '../utils/i18n';
 import { RouteCategory, SpeedRun } from '../types/climbing';
 
 interface LeaderboardEntry {
@@ -246,6 +246,11 @@ const MONTH_NAMES_EN = [
   'July', 'August', 'September', 'October', 'November', 'December'
 ];
 
+const MONTH_NAMES_DE = [
+  'Januar', 'Februar', 'März', 'April', 'Mai', 'Juni',
+  'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember'
+];
+
 interface LeaderboardsProps {
   lang?: Language;
   runs?: SpeedRun[];
@@ -255,11 +260,11 @@ interface LeaderboardsProps {
   currentCategory?: RouteCategory;
 }
 
-const getCategoryShort = (cat: RouteCategory | 'all') => {
+const getCategoryShort = (cat: RouteCategory | 'all', lang: Language = 'cs') => {
   if (cat === 'youth_u15') return '10m U15';
   if (cat === 'youth_u13') return '10m U13';
-  if (cat === 'adults_15m') return '15m Dospělí';
-  return 'Vše';
+  if (cat === 'adults_15m') return pickLang(lang, '15m Dospělí', '15m Adults', '15m Erwachsene');
+  return pickLang(lang, 'Vše', 'All', 'Alle');
 };
 
 export const Leaderboards: React.FC<LeaderboardsProps> = ({
@@ -321,10 +326,13 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
     setSubCategory(currentCategory);
   }, [currentCategory]);
 
-  // Dynamic user entry for IFSC leaderboard matching active categoryFilter
+  // Dynamic user entry for IFSC leaderboard matching active categoryFilter (full climbs only)
   const dynamicUserEntry = useMemo<LeaderboardEntry | null>(() => {
     const validRuns = userRuns.filter(
-      (r) => !r.isFalseStart && (categoryFilter === 'all' ? true : r.routeCategory === categoryFilter)
+      (r) =>
+        !r.isFalseStart &&
+        isFullClimbRun(r) &&
+        (categoryFilter === 'all' ? true : r.routeCategory === categoryFilter)
     );
     if (validRuns.length === 0) return null;
 
@@ -332,7 +340,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
     return {
       id: 'active-user-best',
       rank: 0,
-      climberName: `${profile.name || (lang === 'cs' ? 'Můj profil' : 'My profile')} (Vy)`,
+      climberName: `${profile.name || pickLang(lang, 'Můj profil', 'My profile', 'Mein Profil')} (${pickLang(lang, 'Vy', 'You', 'Du')})`,
       country: profile.nationality,
       countryCode: profile.nationalityCode,
       flagEmoji: profile.flagEmoji,
@@ -341,7 +349,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
       totalTime: bestRun.totalTime,
       splits: bestRun.splits,
       gym: bestRun.gym,
-      event: `Nejlepší výkon (${getCategoryShort(bestRun.routeCategory)})`,
+      event: `${pickLang(lang, 'Nejlepší výkon', 'Personal Best', 'Bestzeit')} (${getCategoryShort(bestRun.routeCategory, lang)})`,
       date: bestRun.date.split('T')[0],
       isVerified: true,
       isUser: true,
@@ -378,7 +386,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
     const monthStr = String(calendarMonth + 1).padStart(2, '0');
     const days = [];
 
-    const validRuns = historyRuns.filter((r) => !r.isFalseStart);
+    const validRuns = historyRuns.filter((r) => !r.isFalseStart && isFullClimbRun(r));
     const allTimeBest = validRuns.length > 0 ? Math.min(...validRuns.map((r) => r.totalTime)) : null;
 
     let activeDaysCount = 0;
@@ -388,7 +396,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
       const dayStr = String(day).padStart(2, '0');
       const dateKey = `${calendarYear}-${monthStr}-${dayStr}`;
       const dayRuns = runsByDate[dateKey] || [];
-      const validDayRuns = dayRuns.filter((r) => !r.isFalseStart);
+      const validDayRuns = dayRuns.filter((r) => !r.isFalseStart && isFullClimbRun(r));
 
       let bestTime: number | null = null;
       let isPB = false;
@@ -429,10 +437,10 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
     return historyRuns.filter((r) => r.date.startsWith(selectedCalendarDate));
   }, [selectedCalendarDate, historyRuns]);
 
-  // Real Progression Curve Points
+  // Real Progression Curve Points (full climbs only)
   const progressionData = useMemo(() => {
     const valid = historyRuns
-      .filter((r) => !r.isFalseStart && r.totalTime > 0)
+      .filter((r) => !r.isFalseStart && r.totalTime > 0 && isFullClimbRun(r))
       .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
     if (valid.length === 0) return null;
@@ -479,9 +487,9 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
     };
   }, [historyRuns]);
 
-  // Overall metrics calculated from REAL runs matching categoryFilter
+  // Overall metrics calculated from REAL full runs matching categoryFilter
   const metrics = useMemo(() => {
-    const valid = historyRuns.filter((r) => !r.isFalseStart && r.totalTime > 0);
+    const valid = historyRuns.filter((r) => !r.isFalseStart && r.totalTime > 0 && isFullClimbRun(r));
     const fallbackPb =
       categoryFilter === 'all'
         ? profile.personalBest
@@ -567,7 +575,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
     const newEntry: LeaderboardEntry = {
       id: 'sub-' + Date.now(),
       rank: 0,
-      climberName: `${subName} (Vy)`,
+      climberName: `${subName} (${pickLang(lang, 'Vy', 'You', 'Du')})`,
       country: profile.nationality,
       countryCode: profile.nationalityCode,
       flagEmoji: profile.flagEmoji,
@@ -642,6 +650,8 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
   const monthLabel =
     lang === 'cs'
       ? `${MONTH_NAMES_CS[calendarMonth]} ${calendarYear}`
+      : lang === 'de'
+      ? `${MONTH_NAMES_DE[calendarMonth]} ${calendarYear}`
       : `${MONTH_NAMES_EN[calendarMonth]} ${calendarYear}`;
 
   return (
@@ -651,12 +661,21 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
         <div>
           <h1 className="text-2xl sm:text-3xl font-black text-slate-950 dark:text-white tracking-tight flex items-center gap-2">
             <Trophy className="w-7 h-7 text-amber-500" />
-            <span>{activeMainTab === 'leaderboard' ? 'Světové & Oficiální žebříčky' : 'Tréninková historie & Kalendář'}</span>
+            <span>
+              {activeMainTab === 'leaderboard'
+                ? pickLang(lang, 'Světové & Oficiální žebříčky', 'World & Official Rankings', 'Welt- & Offizielle Ranglisten')
+                : pickLang(lang, 'Tréninková historie & Kalendář', 'Training History & Calendar', 'Trainingshistorie & Kalender')}
+            </span>
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             {activeMainTab === 'leaderboard'
-              ? 'Světové rekordy IFSC a ověřené časy lezců'
-              : 'Reálný přehled vašich tréninkových dnů, graf zrychlování a správa pokusů'}
+              ? pickLang(lang, 'Světové rekordy IFSC a ověřené časy lezců', 'IFSC World Records & verified climber times', 'IFSC-Weltrekorde & verifizierte Zeiten')
+              : pickLang(
+                  lang,
+                  'Reálný přehled vašich tréninkových dnů, graf zrychlování a správa pokusů',
+                  'Overview of your training days, progression curve, and attempt history',
+                  'Übersicht deiner Trainingstage, Fortschrittskurve & Versuchsverwaltung'
+                )}
           </p>
         </div>
 
@@ -666,7 +685,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
             <button
               onClick={onOpenAuth}
               className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-700 dark:text-slate-300 hover:border-red-500 transition-colors flex items-center gap-1.5"
-              title="Upravit profil lezce a národnost"
+              title={pickLang(lang, 'Upravit profil lezce a národnost', 'Edit climber profile & nationality', 'Kletterprofil & Nationalität bearbeiten')}
             >
               <span className="text-base">{profile.flagEmoji}</span>
               <span className="truncate max-w-[120px]">{profile.name}</span>
@@ -683,7 +702,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
               }`}
             >
               <CalendarIcon className="w-4 h-4 text-red-600" />
-              <span>{lang === 'cs' ? 'Kalendář & Grafy' : 'Calendar & Progress'}</span>
+              <span>{pickLang(lang, 'Kalendář & Grafy', 'Calendar & Progress', 'Kalender & Verlauf')}</span>
             </button>
             <button
               onClick={() => setActiveMainTab('leaderboard')}
@@ -694,7 +713,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
               }`}
             >
               <Trophy className="w-4 h-4 text-amber-500" />
-              <span>{lang === 'cs' ? 'IFSC Žebříčky' : 'IFSC Rankings'}</span>
+              <span>{pickLang(lang, 'IFSC Žebříčky', 'IFSC Rankings', 'IFSC-Rangliste')}</span>
             </button>
           </div>
         </div>
@@ -740,7 +759,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                       : 'text-slate-600 dark:text-slate-400'
                   }`}
                 >
-                  Vše
+                  {pickLang(lang, 'Vše', 'All', 'Alle')}
                 </button>
                 <button
                   onClick={() => setCategoryFilter('adults_15m')}
@@ -750,7 +769,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                       : 'text-slate-600 dark:text-slate-400'
                   }`}
                 >
-                  15m Dospělí
+                  {pickLang(lang, '15m Dospělí', '15m Adults', '15m Erwachsene')}
                 </button>
                 <button
                   onClick={() => setCategoryFilter('youth_u15')}
@@ -781,7 +800,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                 className="min-h-[40px] px-3.5 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm active:scale-95 flex items-center gap-1.5 shrink-0"
               >
                 <Plus className="w-4 h-4" />
-                <span>Zapsat čas</span>
+                <span>{pickLang(lang, 'Zapsat čas', 'Submit Time', 'Zeit eintragen')}</span>
               </button>
             </div>
           </div>
@@ -793,23 +812,23 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                 <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 font-bold border-b border-slate-200 dark:border-slate-800">
                   <tr>
                     <th className="py-3 px-3 sm:px-4 w-12 text-center">#</th>
-                    <th className="py-3 px-3 sm:px-4">Lezec & Národnost</th>
-                    <th className="py-3 px-3 sm:px-4">Čas</th>
+                    <th className="py-3 px-3 sm:px-4">{pickLang(lang, 'Lezec & Národnost', 'Climber & Nation', 'Kletterer & Nation')}</th>
+                    <th className="py-3 px-3 sm:px-4">{pickLang(lang, 'Čas', 'Time', 'Zeit')}</th>
                     <th className="py-3 px-3 sm:px-4 hidden md:table-cell">
                       {categoryFilter === 'youth_u15' || categoryFilter === 'youth_u13'
-                        ? 'Mezičasy (3.3m / 6.6m / 10m)'
+                        ? `${pickLang(lang, 'Mezičasy', 'Splits', 'Splits')} (5m / 10m)`
                         : categoryFilter === 'adults_15m'
-                        ? 'Mezičasy (5m / 10m / 15m)'
-                        : 'Mezičasy (S1 / S2 / S3)'}
+                        ? `${pickLang(lang, 'Mezičasy', 'Splits', 'Splits')} (5m / 10m / 15m)`
+                        : pickLang(lang, 'Mezičasy', 'Splits', 'Splits')}
                     </th>
-                    <th className="py-3 px-3 sm:px-4 hidden sm:table-cell">Lokalita / Akce</th>
-                    <th className="py-3 px-3 sm:px-4 hidden lg:table-cell">Datum</th>
+                    <th className="py-3 px-3 sm:px-4 hidden sm:table-cell">{pickLang(lang, 'Lokalita / Akce', 'Venue / Event', 'Halle / Event')}</th>
+                    <th className="py-3 px-3 sm:px-4 hidden lg:table-cell">{pickLang(lang, 'Datum', 'Date', 'Datum')}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
                   {filteredEntries.map((entry, index) => {
                     const rank = index + 1;
-                    const isUser = entry.isUser || entry.climberName.includes('(Vy)');
+                    const isUser = entry.isUser || entry.id === 'active-user-best';
                     return (
                       <tr
                         key={entry.id}
@@ -844,7 +863,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                               {entry.countryCode}
                             </span>
                             {entry.isVerified && (
-                              <span title="Oficiálně ověřený čas">
+                              <span title={pickLang(lang, 'Oficiálně ověřený čas', 'Officially verified time', 'Offiziell verifizierte Zeit')}>
                                 <CheckCircle2 className="w-3.5 h-3.5 text-blue-500 shrink-0" />
                               </span>
                             )}
@@ -858,8 +877,10 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                             {entry.totalTime.toFixed(3)}s
                           </span>
                         </td>
-                        <td className="py-3.5 px-3 sm:px-4 hidden md:table-cell font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                          {entry.splits.split1.toFixed(2)}s / {entry.splits.split2.toFixed(2)}s / {entry.splits.split3.toFixed(2)}s
+                        <td className="py-3.5 px-3 sm:px-4 hidden md:table-cell font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          {entry.splits.split2 === 0
+                            ? `${entry.splits.split1.toFixed(2)}s / ${entry.splits.split3.toFixed(2)}s`
+                            : `${entry.splits.split1.toFixed(2)}s / ${entry.splits.split2.toFixed(2)}s / ${entry.splits.split3.toFixed(2)}s`}
                         </td>
                         <td className="py-3.5 px-3 sm:px-4 hidden sm:table-cell text-slate-600 dark:text-slate-300">
                           <div className="font-medium truncate max-w-[200px]">{entry.gym}</div>
@@ -887,9 +908,9 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
               <div className="flex items-center gap-2">
                 <span className="font-bold text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
                   <span className="text-base">{profile.flagEmoji}</span>
-                  <span>{profile.name || (lang === 'cs' ? 'Můj profil' : 'My profile')}</span>
+                  <span>{profile.name || pickLang(lang, 'Můj profil', 'My profile', 'Mein Profil')}</span>
                   <span className="text-slate-400">
-                    ({historyRuns.length} výlezů · {getCategoryShort(categoryFilter)})
+                    ({historyRuns.length} {pickLang(lang, 'výlezů', 'runs', 'Läufe')} · {getCategoryShort(categoryFilter, lang)})
                   </span>
                 </span>
               </div>
@@ -910,10 +931,10 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                       type="button"
                       onClick={() => setShowClearConfirm(true)}
                       className="px-2.5 py-1 rounded-xl bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 border border-red-500/30 transition-colors font-bold flex items-center gap-1 text-[11px]"
-                      title="Smazat všechny zaznamenané výkony"
+                      title={pickLang(lang, 'Smazat všechny zaznamenané výkony', 'Delete all recorded runs', 'Alle gespeicherten Läufe löschen')}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span>Smazat historii</span>
+                      <span>{pickLang(lang, 'Smazat historii', 'Clear History', 'Verlauf löschen')}</span>
                     </button>
                   </>
                 )}
@@ -923,10 +944,10 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
             {/* Category switcher inside Calendar & Graphs */}
             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-1 border-t border-slate-200/70 dark:border-slate-800">
               {([
-                { id: 'adults_15m', label: '15m Dospělí' },
+                { id: 'adults_15m', label: pickLang(lang, '15m Dospělí', '15m Adults', '15m Erwachsene') },
                 { id: 'youth_u15', label: '10m U15' },
                 { id: 'youth_u13', label: '10m U13' },
-                { id: 'all', label: 'Všechny kategorie' },
+                { id: 'all', label: pickLang(lang, 'Všechny kategorie', 'All Categories', 'Alle Kategorien') },
               ] as const).map((cat) => (
                 <button
                   key={cat.id}
@@ -951,7 +972,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
             <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
               <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-                Osobní rekord ({getCategoryShort(categoryFilter)})
+                {pickLang(lang, 'Osobní rekord', 'Personal Best', 'Bestzeit')} ({getCategoryShort(categoryFilter, lang)})
               </span>
               <span className="text-xl sm:text-2xl font-mono font-black text-red-600 dark:text-red-400 mt-0.5 block">
                 {metrics.bestTime}
@@ -962,17 +983,27 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
             </div>
 
             <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
-              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Tréninků v měsíci</span>
+              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
+                {pickLang(lang, 'Tréninků v měsíci', 'Monthly Sessions', 'Monatstraining')}
+              </span>
               <span className="text-xl sm:text-2xl font-mono font-black text-slate-900 dark:text-white mt-0.5 block">
-                {metrics.activeDays} {metrics.activeDays === 1 ? 'den' : metrics.activeDays >= 2 && metrics.activeDays <= 4 ? 'dny' : 'dní'}
+                {metrics.activeDays}{' '}
+                {pickLang(
+                  lang,
+                  metrics.activeDays === 1 ? 'den' : metrics.activeDays >= 2 && metrics.activeDays <= 4 ? 'dny' : 'dní',
+                  metrics.activeDays === 1 ? 'day' : 'days',
+                  metrics.activeDays === 1 ? 'Tag' : 'Tage'
+                )}
               </span>
               <span className="text-[10px] text-slate-400 block mt-0.5">
-                {metrics.totalRunsThisMonth} výlezů v {monthLabel}
+                {metrics.totalRunsThisMonth} {pickLang(lang, 'výlezů v', 'runs in', 'Läufe im')} {monthLabel}
               </span>
             </div>
 
             <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
-              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Průměrná reakce</span>
+              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
+                {pickLang(lang, 'Průměrná reakce', 'Avg Reaction', 'Ø Reaktion')}
+              </span>
               <span className="text-xl sm:text-2xl font-mono font-black text-amber-500 mt-0.5 block">
                 {metrics.avgReaction}
               </span>
@@ -980,12 +1011,14 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
             </div>
 
             <div className="p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm">
-              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">Konzistence výlezů</span>
+              <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
+                {pickLang(lang, 'Konzistence výlezů', 'Consistency', 'Konstanz')}
+              </span>
               <span className="text-xl sm:text-2xl font-mono font-black text-emerald-500 mt-0.5 block">
                 {metrics.successRate}%
               </span>
               <span className="text-[10px] text-slate-400 block mt-0.5">
-                {metrics.totalRunsAllTime} výlezů v kategorii
+                {metrics.totalRunsAllTime} {pickLang(lang, 'výlezů v kategorii', 'runs in category', 'Läufe in Kategorie')}
               </span>
             </div>
           </div>
@@ -996,11 +1029,13 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
               <div className="flex items-center gap-2">
                 <TrendingUp className="w-5 h-5 text-red-600" />
                 <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
-                  Křivka progresu – {getCategoryShort(categoryFilter)} (Čas v sekundách)
+                  {pickLang(lang, 'Křivka progresu', 'Progression Curve', 'Fortschrittskurve')} – {getCategoryShort(categoryFilter, lang)} ({pickLang(lang, 'Čas v sekundách', 'Time in seconds', 'Zeit in Sekunden')})
                 </h3>
               </div>
               <span className="text-xs text-slate-400 font-mono">
-                {progressionData ? `${progressionData.count} platných pokusů` : '0 pokusů'}
+                {progressionData
+                  ? `${progressionData.count} ${pickLang(lang, 'platných pokusů', 'valid attempts', 'gültige Versuche')}`
+                  : `0 ${pickLang(lang, 'pokusů', 'attempts', 'Versuche')}`}
               </span>
             </div>
 
@@ -1018,7 +1053,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                     {/* Reference top/bottom time lines */}
                     <line x1="0" y1="22" x2="500" y2="22" stroke="#ef4444" strokeDasharray="3 3" strokeWidth="0.8" opacity="0.4" />
                     <text x="5" y="18" fill="#ef4444" fontSize="8" fontFamily="monospace">
-                      Nejlepší: {progressionData.minTime.toFixed(2)}s
+                      {pickLang(lang, 'Nejlepší:', 'Best:', 'Beste:')} {progressionData.minTime.toFixed(2)}s
                     </text>
 
                     {progressionData.maxTime > progressionData.minTime && (
@@ -1077,17 +1112,17 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                   </svg>
                 </div>
                 <div className="flex justify-between text-[11px] text-slate-500 font-mono">
-                  <span>První zaznamenaný pokus ({progressionData.points[0]?.date})</span>
+                  <span>{pickLang(lang, 'První zaznamenaný pokus', 'First recorded run', 'Erster Lauf')} ({progressionData.points[0]?.date})</span>
                   <span className="text-red-500 font-bold">
-                    Nejlepší čas: {progressionData.minTime.toFixed(3)}s ({progressionData.bestRun.date.split('T')[0]})
+                    {pickLang(lang, 'Nejlepší čas:', 'Best time:', 'Bestzeit:')} {progressionData.minTime.toFixed(3)}s ({progressionData.bestRun.date.split('T')[0]})
                   </span>
                 </div>
               </div>
             ) : (
               <div className="py-8 text-center bg-slate-50 dark:bg-slate-950 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 text-slate-400 text-xs space-y-1">
                 <Clock className="w-6 h-6 mx-auto text-slate-400" />
-                <p className="font-bold">Zatím žádné zaznamenané pokusy pro graf progresu</p>
-                <p className="text-[11px]">Změřte svůj první výlez v sekci Časomíra pro automatické zobrazení křivky!</p>
+                <p className="font-bold">{pickLang(lang, 'Zatím žádné zaznamenané pokusy pro graf progresu', 'No recorded runs for progression graph yet', 'Noch keine Läufe für das Verlaufsdiagramm')}</p>
+                <p className="text-[11px]">{pickLang(lang, 'Změřte svůj první výlez v sekci Časomíra pro automatické zobrazení křivky!', 'Record your first climb in the Timer view to plot your curve!', 'Messe deinen ersten Lauf im Timer, um die Kurve anzuzeigen!')}</p>
               </div>
             )}
           </div>
@@ -1098,7 +1133,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
               <div className="flex items-center gap-2">
                 <CalendarIcon className="w-5 h-5 text-red-600" />
                 <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
-                  Tréninkový kalendář – {monthLabel}
+                  {pickLang(lang, 'Tréninkový kalendář', 'Training Calendar', 'Trainingskalender')} – {monthLabel}
                 </h3>
               </div>
 
@@ -1108,18 +1143,24 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                   type="button"
                   onClick={handlePrevMonth}
                   className="p-1.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400 transition-colors"
-                  title="Předchozí měsíc"
+                  title={pickLang(lang, 'Předchozí měsíc', 'Previous month', 'Vorheriger Monat')}
                 >
                   <ChevronLeft className="w-4 h-4" />
                 </button>
                 <span className="text-xs font-mono font-bold text-slate-700 dark:text-slate-300 px-1">
-                  {calendarData.activeDaysCount} {calendarData.activeDaysCount === 1 ? 'den' : 'dnů'} s tréninkem
+                  {calendarData.activeDaysCount}{' '}
+                  {pickLang(
+                    lang,
+                    calendarData.activeDaysCount === 1 ? 'den s tréninkem' : 'dnů s tréninkem',
+                    calendarData.activeDaysCount === 1 ? 'training day' : 'training days',
+                    calendarData.activeDaysCount === 1 ? 'Trainingstag' : 'Trainingstage'
+                  )}
                 </span>
                 <button
                   type="button"
                   onClick={handleNextMonth}
                   className="p-1.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-400 transition-colors"
-                  title="Následující měsíc"
+                  title={pickLang(lang, 'Následující měsíc', 'Next month', 'Nächster Monat')}
                 >
                   <ChevronRight className="w-4 h-4" />
                 </button>
@@ -1128,7 +1169,12 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
 
             {/* Days Grid */}
             <div className="grid grid-cols-7 gap-1.5 text-center text-xs">
-              {['Po', 'Út', 'St', 'Čt', 'Pá', 'So', 'Ne'].map((d) => (
+              {(lang === 'cs'
+                ? ['Po', 'Út', 'St', 'Čt', 'Pá', 'So', 'Ne']
+                : lang === 'de'
+                ? ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So']
+                : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+              ).map((d) => (
                 <div key={d} className="font-bold text-slate-400 py-1 text-[11px]">
                   {d}
                 </div>
@@ -1172,7 +1218,13 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                     )}
                     {c.runs > 0 && (
                       <span className="text-[9px] text-slate-400 mt-0.5">
-                        {c.runs} {c.runs === 1 ? 'pokus' : c.runs < 5 ? 'pokusy' : 'pokusů'}
+                        {c.runs}{' '}
+                        {pickLang(
+                          lang,
+                          c.runs === 1 ? 'pokus' : c.runs < 5 ? 'pokusy' : 'pokusů',
+                          c.runs === 1 ? 'run' : 'runs',
+                          c.runs === 1 ? 'Lauf' : 'Läufe'
+                        )}
                       </span>
                     )}
                   </div>
@@ -1187,7 +1239,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                   <div className="flex items-center gap-2">
                     <Flame className="w-4 h-4 text-red-600" />
                     <h4 className="font-bold text-sm text-slate-900 dark:text-white">
-                      Trénink ze dne {selectedCalendarDate} ({selectedDateRuns.length} výlezů)
+                      {pickLang(lang, 'Trénink ze dne', 'Training on', 'Training am')} {selectedCalendarDate} ({selectedDateRuns.length} {pickLang(lang, 'výlezů', 'runs', 'Läufe')})
                     </h4>
                   </div>
                   <button
@@ -1195,7 +1247,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                     onClick={() => setSelectedCalendarDate(null)}
                     className="text-xs text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 font-bold"
                   >
-                    Zavřít
+                    {pickLang(lang, 'Zavřít', 'Close', 'Schließen')}
                   </button>
                 </div>
 
@@ -1211,22 +1263,32 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                         </span>
                         {run.isPersonalBest && (
                           <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300">
-                            PB
+                            {isFullClimbRun(run) ? 'PB' : pickLang(lang, 'PB úseku', 'Segment PB', 'Sektor-PB')}
+                          </span>
+                        )}
+                        {!isFullClimbRun(run) && run.segmentLabel && (
+                          <span className="text-[11px] font-bold text-blue-600 dark:text-blue-400">
+                            {run.segmentLabel}
                           </span>
                         )}
                         {run.isFalseStart && (
                           <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300">
-                            Ulitý start
+                            {pickLang(lang, 'Ulitý start', 'False Start', 'Fehlstart')}
                           </span>
                         )}
                         <span className="text-slate-500 font-medium">
-                          {getCategoryShort(run.routeCategory)} · {run.gym}
+                          {getCategoryShort(run.routeCategory, lang)} · {run.gym}
                         </span>
                       </div>
 
                       <div className="flex items-center gap-3">
-                        <span className="text-[11px] font-mono text-slate-400">
-                          {run.routeCategory === 'adults_15m'
+                        <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                          {!isFullClimbRun(run) && run.segmentId !== '0_10'
+                            ? `${pickLang(lang, 'Úsek:', 'Segment:', 'Abschnitt:')} ${run.segmentLabel || run.segmentId}`
+                            : (run.routeCategory !== 'adults_15m' && run.splits.split2 === 0) ||
+                              run.segmentId === '0_10'
+                            ? `0–5m: ${run.splits.split1.toFixed(2)}s / 5–10m: ${run.splits.split3.toFixed(2)}s`
+                            : run.routeCategory === 'adults_15m'
                             ? `5m: ${run.splits.split1.toFixed(2)}s / 10m: ${run.splits.split2.toFixed(2)}s / 15m: ${run.splits.split3.toFixed(2)}s`
                             : `3.3m: ${run.splits.split1.toFixed(2)}s / 6.6m: ${run.splits.split2.toFixed(2)}s / 10m: ${run.splits.split3.toFixed(2)}s`}
                         </span>
@@ -1234,7 +1296,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                           type="button"
                           onClick={() => handleDeleteSingleRun(run.id)}
                           className="p-1 rounded-lg hover:bg-red-50 dark:hover:bg-red-950 text-slate-400 hover:text-red-600 transition-colors"
-                          title="Smazat tento pokus"
+                          title={pickLang(lang, 'Smazat tento pokus', 'Delete this run', 'Lauf löschen')}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -1255,7 +1317,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
             <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-slate-800">
               <h3 className="font-display font-black text-lg text-slate-950 dark:text-white flex items-center gap-2">
                 <Trophy className="w-5 h-5 text-amber-500" />
-                <span>Zapsat čas do žebříčku</span>
+                <span>{pickLang(lang, 'Zapsat čas do žebříčku', 'Submit Time to Rankings', 'Zeit in Rangliste eintragen')}</span>
               </h3>
               <button
                 onClick={() => setShowSubmitModal(false)}
@@ -1268,7 +1330,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
             <form onSubmit={handleSubmitRun} className="space-y-3 text-xs">
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Jméno lezce
+                  {pickLang(lang, 'Jméno lezce', 'Climber Name', 'Name des Kletterers')}
                 </label>
                 <input
                   type="text"
@@ -1281,7 +1343,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
 
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Dosažený čas (vteřiny s tisícinami)
+                  {pickLang(lang, 'Dosažený čas (vteřiny s tisícinami)', 'Time (seconds, 3 decimals)', 'Zeit (Sekunden mit Tausendsteln)')}
                 </label>
                 <input
                   type="number"
@@ -1289,7 +1351,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                   min="3.0"
                   max="30.0"
                   required
-                  placeholder="např. 5.642"
+                  placeholder={pickLang(lang, 'např. 5.642', 'e.g. 5.642', 'z.B. 5.642')}
                   value={subTime}
                   onChange={(e) => setSubTime(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white font-mono text-base font-bold"
@@ -1298,22 +1360,22 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
 
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Kategorie cesty
+                  {pickLang(lang, 'Kategorie cesty', 'Route Category', 'Routenkategorie')}
                 </label>
                 <select
                   value={subCategory}
                   onChange={(e) => setSubCategory(e.target.value as any)}
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
                 >
-                  <option value="adults_15m">15m Standardní dospělí</option>
-                  <option value="youth_u15">10m Mládež U15</option>
-                  <option value="youth_u13">10m Mládež U13</option>
+                  <option value="adults_15m">{pickLang(lang, '15m Standardní dospělí', '15m Standard Adults', '15m Standard Erwachsene')}</option>
+                  <option value="youth_u15">{pickLang(lang, '10m Mládež U15', '10m Youth U15', '10m Jugend U15')}</option>
+                  <option value="youth_u13">{pickLang(lang, '10m Mládež U13', '10m Youth U13', '10m Jugend U13')}</option>
                 </select>
               </div>
 
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Lezecká stěna / Tělocvična
+                  {pickLang(lang, 'Lezecká stěna / Tělocvična', 'Climbing Wall / Gym', 'Kletterwand / Halle')}
                 </label>
                 <input
                   type="text"
@@ -1326,7 +1388,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
 
               <div>
                 <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1">
-                  Událost / Závod
+                  {pickLang(lang, 'Událost / Závod', 'Event / Comp', 'Event / Wettkampf')}
                 </label>
                 <input
                   type="text"
@@ -1342,13 +1404,13 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                   onClick={() => setShowSubmitModal(false)}
                   className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300"
                 >
-                  Zrušit
+                  {pickLang(lang, 'Zrušit', 'Cancel', 'Abbrechen')}
                 </button>
                 <button
                   type="submit"
                   className="px-5 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl font-bold shadow-md"
                 >
-                  Uložit čas
+                  {pickLang(lang, 'Uložit čas', 'Save Time', 'Zeit speichern')}
                 </button>
               </div>
             </form>
@@ -1366,10 +1428,15 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
 
             <div className="text-center space-y-1">
               <h3 className="font-display font-black text-base text-slate-950 dark:text-white">
-                Smazat celou historii výlezů?
+                {pickLang(lang, 'Smazat celou historii výlezů?', 'Clear entire run history?', 'Gesamten Verlauf löschen?')}
               </h3>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Tato akce trvale odstraní všech {userRuns.length} naměřených pokusů včetně mezičasů a kalendářních záznamů.
+                {pickLang(
+                  lang,
+                  `Tato akce trvale odstraní všech ${userRuns.length} naměřených pokusů včetně mezičasů a kalendářních záznamů.`,
+                  `This will permanently delete all ${userRuns.length} recorded runs, splits, and calendar entries.`,
+                  `Dies löscht dauerhaft alle ${userRuns.length} gespeicherten Läufe, Splits und Kalendereinträge.`
+                )}
               </p>
             </div>
 
@@ -1379,14 +1446,14 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                 onClick={() => setShowClearConfirm(false)}
                 className="py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-bold text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
-                Ponechat
+                {pickLang(lang, 'Ponechat', 'Keep', 'Behalten')}
               </button>
               <button
                 type="button"
                 onClick={handleClearAllHistory}
                 className="py-2.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-sm"
               >
-                Ano, vymazat
+                {pickLang(lang, 'Ano, vymazat', 'Yes, clear all', 'Ja, alles löschen')}
               </button>
             </div>
           </div>

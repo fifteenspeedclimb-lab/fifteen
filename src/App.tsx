@@ -16,8 +16,21 @@ import { AiAnalysisModal } from './components/AiAnalysisModal';
 import { LegalModal } from './components/LegalModal';
 import { SettingsModal } from './components/SettingsModal';
 import { AuthModal } from './components/AuthModal';
-import { RouteCategory, SpeedRun } from './types/climbing';
-import { getStoredRuns, getUserProfile, UserProfile, AppSettings, getAppSettings } from './utils/storage';
+import { RouteCategory, SpeedRun, WallSegmentConfig } from './types/climbing';
+import {
+  getStoredRuns,
+  getUserProfile,
+  UserProfile,
+  AppSettings,
+  getAppSettings,
+  SoloGhostConfig,
+  getSoloConfig,
+  saveSoloConfig,
+  DEFAULT_WALL_SEGMENT_CONFIG,
+  getWallSegmentConfig,
+  saveWallSegmentConfig,
+} from './utils/storage';
+import { startHeadphoneRemoteControl } from './utils/audio';
 import { Language, getStoredLanguage, saveStoredLanguage, TRANSLATIONS } from './utils/i18n';
 
 export default function App() {
@@ -26,6 +39,10 @@ export default function App() {
   const [lang, setLang] = useState<Language>(getStoredLanguage());
   const [profile, setProfile] = useState<UserProfile>(getUserProfile);
   const [appSettings, setAppSettings] = useState<AppSettings>(getAppSettings);
+  const [soloConfig, setSoloConfig] = useState<SoloGhostConfig>(getSoloConfig);
+  const [soloLaunchNonce, setSoloLaunchNonce] = useState<number>(0);
+  const [wallSegmentConfig, setWallSegmentConfig] = useState<WallSegmentConfig>(getWallSegmentConfig);
+  const [segmentLaunchNonce, setSegmentLaunchNonce] = useState<number>(0);
   const [currentCategory, setCurrentCategory] = useState<RouteCategory>(
     () => getUserProfile().defaultCategory || 'adults_15m'
   );
@@ -58,6 +75,24 @@ export default function App() {
   const handleLanguageChange = (newLang: Language) => {
     setLang(newLang);
     saveStoredLanguage(newLang);
+  };
+
+  const handleSegmentConfigChange = (nextSeg: WallSegmentConfig) => {
+    saveWallSegmentConfig(nextSeg);
+    setWallSegmentConfig(nextSeg);
+  };
+
+  const handleCategoryChange = (nextCategory: RouteCategory) => {
+    setCurrentCategory(nextCategory);
+    const nextIsYouth = nextCategory === 'youth_u15' || nextCategory === 'youth_u13';
+    const incompatibleForYouth =
+      wallSegmentConfig.segmentId === '0_10' ||
+      wallSegmentConfig.segmentId === '5_10' ||
+      wallSegmentConfig.segmentId === '10_15';
+    const incompatibleForAdult = wallSegmentConfig.segmentId === '5_10_top';
+    if ((nextIsYouth && incompatibleForYouth) || (!nextIsYouth && incompatibleForAdult)) {
+      handleSegmentConfigChange(DEFAULT_WALL_SEGMENT_CONFIG);
+    }
   };
 
   const handleRunFinished = (newRun: SpeedRun) => {
@@ -101,7 +136,7 @@ export default function App() {
         onOpenAuth={() => setShowAuthModal(true)}
         userProfile={profile}
         currentCategory={currentCategory}
-        onSelectCategory={setCurrentCategory}
+        onSelectCategory={handleCategoryChange}
         lang={lang}
       />
 
@@ -112,14 +147,23 @@ export default function App() {
             onRunFinished={handleRunFinished}
             onOpenAnalysis={handleOpenAiAnalysis}
             currentCategory={currentCategory}
-            onSelectCategory={setCurrentCategory}
+            onSelectCategory={handleCategoryChange}
             lang={lang}
             userProfile={profile}
             appSettings={appSettings}
+            soloConfig={soloConfig}
+            onSoloConfigChange={(nextSolo) => {
+              saveSoloConfig(nextSolo);
+              setSoloConfig(nextSolo);
+            }}
+            soloLaunchNonce={soloLaunchNonce}
+            wallSegmentConfig={wallSegmentConfig}
+            onWallSegmentChange={handleSegmentConfigChange}
+            segmentLaunchNonce={segmentLaunchNonce}
             onProfileSwitched={(switched) => {
               setProfile(switched);
               if (switched.defaultCategory) {
-                setCurrentCategory(switched.defaultCategory);
+                handleCategoryChange(switched.defaultCategory);
               }
             }}
             onDeleteRun={(runId) => {
@@ -140,9 +184,51 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'ghost' && <GhostAudioPacer lang={lang} currentCategory={currentCategory} />}
+        {activeTab === 'ghost' && (
+          <GhostAudioPacer
+            lang={lang}
+            currentCategory={currentCategory}
+            runs={runs}
+            soloConfig={soloConfig}
+            onSoloConfigChange={(nextSolo) => {
+              saveSoloConfig(nextSolo);
+              setSoloConfig(nextSolo);
+            }}
+            onStartSoloSession={(nextSolo) => {
+              const activeSolo = { ...nextSolo, enabled: true };
+              saveSoloConfig(activeSolo);
+              setSoloConfig(activeSolo);
+              if (activeSolo.headphoneButtonTrigger) {
+                // Warm up silent MediaSession inside active click gesture
+                startHeadphoneRemoteControl({ onPrimary: () => {} });
+              }
+              setSoloLaunchNonce((n) => n + 1);
+              setActiveTab('timer');
+            }}
+            onOpenAnalysis={handleOpenAiAnalysis}
+          />
+        )}
 
-        {activeTab === 'training' && <TrainingRoutines lang={lang} />}
+        {activeTab === 'training' && (
+          <TrainingRoutines
+            lang={lang}
+            runs={runs}
+            currentCategory={currentCategory}
+            onSelectCategory={handleCategoryChange}
+            wallSegmentConfig={wallSegmentConfig}
+            onSelectSegment={handleSegmentConfigChange}
+            onLaunchSegmentTimer={(nextSeg) => {
+              handleSegmentConfigChange(nextSeg);
+              if (nextSeg.headphoneStart) {
+                startHeadphoneRemoteControl({ onPrimary: () => {} });
+              }
+              setSegmentLaunchNonce((n) => n + 1);
+              setActiveTab('timer');
+            }}
+            onOpenAnalysis={handleOpenAiAnalysis}
+            onRunsChanged={handleRunsChanged}
+          />
+        )}
 
         {activeTab === 'leaderboard' && (
           <Leaderboards
@@ -178,6 +264,7 @@ export default function App() {
       {analyzingRun && (
         <AiAnalysisModal
           run={analyzingRun}
+          lang={lang}
           onClose={() => setAnalyzingRun(null)}
           onRunUpdated={handleRunUpdated}
         />
@@ -194,7 +281,7 @@ export default function App() {
           onProfileUpdated={(updatedProfile) => {
             setProfile(updatedProfile);
             if (updatedProfile.defaultCategory) {
-              setCurrentCategory(updatedProfile.defaultCategory);
+              handleCategoryChange(updatedProfile.defaultCategory);
             }
           }}
           onRunsChanged={handleRunsChanged}
@@ -225,11 +312,11 @@ export default function App() {
           }}
           userProfile={profile}
           currentCategory={currentCategory}
-          onSelectCategory={setCurrentCategory}
+          onSelectCategory={handleCategoryChange}
           onProfileUpdated={(updatedProfile) => {
             setProfile(updatedProfile);
             if (updatedProfile.defaultCategory) {
-              setCurrentCategory(updatedProfile.defaultCategory);
+              handleCategoryChange(updatedProfile.defaultCategory);
             }
           }}
           appSettings={appSettings}

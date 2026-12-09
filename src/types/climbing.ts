@@ -1,9 +1,27 @@
 export type RouteCategory = 'adults_15m' | 'youth_u15' | 'youth_u13';
 
+export type WallSegmentId =
+  | 'full'
+  | '0_5'
+  | '0_10'
+  | '5_10'
+  | '10_15'
+  | '5_10_top'
+  | 'custom';
+
+export type SegmentTriggerType = 'foot' | 'hand';
+
+export interface WallSegmentConfig {
+  segmentId: WallSegmentId;
+  label: string;
+  startTrigger: SegmentTriggerType;
+  headphoneStart?: boolean;
+}
+
 export interface SplitData {
-  split1: number; // Section 1 (0-5m or 0-3.3m)
-  split2: number; // Section 2 (5-10m or 3.3-6.6m)
-  split3: number; // Section 3 (10-15m or 6.6-10m)
+  split1: number; // Section 1 (0-5m)
+  split2: number; // Section 2 (5-10m on 15m, 0 on 10m single-split mode)
+  split3: number; // Section 3 (10-15m on 15m, 5-10m on 10m)
 }
 
 export interface AIAnalysisResult {
@@ -53,6 +71,8 @@ export interface SpeedRun {
   isFalseStart: boolean;
   betaUsed: 'standard' | 'tomoa-skip' | 'modern-dyno' | 'youth-flow';
   routeCategory: RouteCategory;
+  segmentId?: WallSegmentId;
+  segmentLabel?: string;
   gym: string;
   climberId?: string;
   climberName: string;

@@ -1,9 +1,12 @@
-import { RouteCategory, SpeedRun } from '../types/climbing';
+import { RouteCategory, SpeedRun, WallSegmentConfig, WallSegmentId } from '../types/climbing';
 
 const STORAGE_KEY = 'speedpeak_runs_v1';
 const PROFILE_KEY = 'speedpeak_profile_v1';
 const PROFILES_LIST_KEY = 'fifteen_profiles_list_v2';
 const ACTIVE_PROFILE_ID_KEY = 'fifteen_active_profile_id_v2';
+
+export const isFullClimbRun = (run: Pick<SpeedRun, 'segmentId'>): boolean =>
+  !run.segmentId || run.segmentId === 'full';
 
 export interface UserProfile {
   id: string;
@@ -53,6 +56,7 @@ export function getBestTimeForCategory(
     (r) =>
       !r.isFalseStart &&
       r.totalTime > 0 &&
+      isFullClimbRun(r) &&
       r.routeCategory === category &&
       (!climberIdOrName || r.climberId === climberIdOrName || r.climberName === climberIdOrName)
   );
@@ -94,13 +98,15 @@ export function saveRun(run: SpeedRun): SpeedRun[] {
   const climberName = run.climberName || profile.name || 'Lezec';
   const flagEmoji = run.flagEmoji || profile.flagEmoji || '🇨🇿';
   const nationalityCode = run.nationalityCode || profile.nationalityCode || 'CZE';
+  const targetSegment: WallSegmentId = run.segmentId || 'full';
 
-  // Calculate if it is a personal best for THIS climber AND THIS route category
+  // Calculate if it is a personal best for THIS climber, THIS route category, AND THIS segment/full-route scope
   const validRuns = currentRuns.filter(
     (r) =>
       !r.isFalseStart &&
       r.totalTime > 0 &&
       r.routeCategory === run.routeCategory &&
+      (r.segmentId || 'full') === targetSegment &&
       (r.climberId === climberId || r.climberName === climberName)
   );
   const currentBest =
@@ -127,7 +133,7 @@ export function saveRun(run: SpeedRun): SpeedRun[] {
       return copy;
     });
     localStorage.setItem(STORAGE_KEY, JSON.stringify(serializableList));
-    if (isPb) {
+    if (isPb && targetSegment === 'full') {
       updateProfilePB(run.totalTime, run.routeCategory);
     }
   }
@@ -384,6 +390,7 @@ export interface AppSettings {
   sensitivityPreset: AiSensitivityPreset;
   showGuides: boolean;
   cameraFit: CameraFitMode;
+  maxCameraFov: boolean;
   defaultFacingMode: 'environment' | 'user';
   showTimerHints: boolean;
 }
@@ -403,6 +410,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   sensitivityPreset: 'medium',
   showGuides: true,
   cameraFit: 'contain',
+  maxCameraFov: true,
   defaultFacingMode: 'environment',
   showTimerHints: true,
 };
@@ -425,7 +433,8 @@ export function getAppSettings(): AppSettings {
           parsed.sensitivityPreset === 'low' || parsed.sensitivityPreset === 'high'
             ? parsed.sensitivityPreset
             : 'medium',
-        cameraFit: parsed.cameraFit === 'cover' ? 'cover' : 'contain',
+        maxCameraFov: parsed.maxCameraFov === false ? false : true,
+        cameraFit: parsed.maxCameraFov === false && parsed.cameraFit === 'cover' ? 'cover' : 'contain',
         defaultFacingMode: parsed.defaultFacingMode === 'user' ? 'user' : 'environment',
         defaultStartMode:
           parsed.defaultStartMode === 'ifsc_countdown' ||
@@ -449,6 +458,134 @@ export function saveAppSettings(settings: AppSettings): void {
   try {
     localStorage.setItem(APP_SETTINGS_KEY, JSON.stringify(settings));
     localStorage.setItem('fifteen_ai_cam_ifsc_v1', settings.ifscStartWithCamera ? 'true' : 'false');
+  } catch {
+    // ignore
+  }
+}
+
+export type SoloWorkoutMode = 'full_climb' | 'reaction_drill';
+export type SoloTargetId = 'pb' | 'sam' | 'ola' | 'target55';
+export type SoloFeedbackLevel = 'coach' | 'minimal' | 'silent';
+
+export interface SoloGhostConfig {
+  enabled: boolean;
+  mode: SoloWorkoutMode;
+  headphoneButtonTrigger: boolean;
+  voiceCommandTrigger: boolean;
+  autoCameraTrigger: boolean;
+  prepWalkDelaySec: 0 | 4 | 6;
+  ghostTarget: SoloTargetId;
+  customTargetTime: number;
+  feedbackLevel: SoloFeedbackLevel;
+  liveSplitCues: boolean;
+  enableMetronome: boolean;
+  cadenceBpm: 195 | 210 | 225;
+  restTimerSec: 0 | 20 | 60 | 90 | 120 | 180;
+  autoRecordVideo: boolean;
+  autoNextLoop: boolean;
+}
+
+const SOLO_CONFIG_KEY = 'fifteen_solo_ghost_config_v1';
+
+export const DEFAULT_SOLO_CONFIG: SoloGhostConfig = {
+  enabled: false,
+  mode: 'full_climb',
+  headphoneButtonTrigger: true,
+  voiceCommandTrigger: false,
+  autoCameraTrigger: false,
+  prepWalkDelaySec: 4,
+  ghostTarget: 'pb',
+  customTargetTime: 6.5,
+  feedbackLevel: 'coach',
+  liveSplitCues: true,
+  enableMetronome: false,
+  cadenceBpm: 210,
+  restTimerSec: 90,
+  autoRecordVideo: true,
+  autoNextLoop: true,
+};
+
+export function getSoloConfig(): SoloGhostConfig {
+  if (typeof window === 'undefined') return DEFAULT_SOLO_CONFIG;
+  try {
+    const raw = localStorage.getItem(SOLO_CONFIG_KEY);
+    if (!raw) return DEFAULT_SOLO_CONFIG;
+    const parsed = JSON.parse(raw);
+    return {
+      ...DEFAULT_SOLO_CONFIG,
+      ...parsed,
+      mode: parsed.mode === 'reaction_drill' ? 'reaction_drill' : 'full_climb',
+      prepWalkDelaySec: parsed.prepWalkDelaySec === 0 || parsed.prepWalkDelaySec === 6 ? parsed.prepWalkDelaySec : 4,
+      ghostTarget:
+        parsed.ghostTarget === 'sam' || parsed.ghostTarget === 'ola' || parsed.ghostTarget === 'target55'
+          ? parsed.ghostTarget
+          : 'pb',
+      customTargetTime:
+        typeof parsed.customTargetTime === 'number' && parsed.customTargetTime >= 2 && parsed.customTargetTime <= 30
+          ? Number(parsed.customTargetTime.toFixed(2))
+          : 6.5,
+      feedbackLevel:
+        parsed.feedbackLevel === 'minimal' || parsed.feedbackLevel === 'silent'
+          ? parsed.feedbackLevel
+          : 'coach',
+      cadenceBpm: parsed.cadenceBpm === 195 || parsed.cadenceBpm === 225 ? parsed.cadenceBpm : 210,
+      restTimerSec:
+        parsed.restTimerSec === 0 ||
+        parsed.restTimerSec === 20 ||
+        parsed.restTimerSec === 60 ||
+        parsed.restTimerSec === 120 ||
+        parsed.restTimerSec === 180
+          ? parsed.restTimerSec
+          : 90,
+      autoRecordVideo: parsed.autoRecordVideo === false ? false : true,
+      autoNextLoop: parsed.autoNextLoop === false ? false : true,
+    };
+  } catch {
+    return DEFAULT_SOLO_CONFIG;
+  }
+}
+
+export function saveSoloConfig(config: SoloGhostConfig): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(SOLO_CONFIG_KEY, JSON.stringify(config));
+  } catch {
+    // ignore
+  }
+}
+
+const WALL_SEGMENT_KEY = 'fifteen_wall_segment_v1';
+
+export const DEFAULT_WALL_SEGMENT_CONFIG: WallSegmentConfig = {
+  segmentId: 'full',
+  label: 'Celá cesta',
+  startTrigger: 'foot',
+  headphoneStart: false,
+};
+
+export function getWallSegmentConfig(): WallSegmentConfig {
+  if (typeof window === 'undefined') return DEFAULT_WALL_SEGMENT_CONFIG;
+  try {
+    const raw = localStorage.getItem(WALL_SEGMENT_KEY);
+    if (!raw) return DEFAULT_WALL_SEGMENT_CONFIG;
+    const parsed = JSON.parse(raw);
+    const validIds: WallSegmentId[] = ['full', '0_5', '0_10', '5_10', '10_15', '5_10_top', 'custom'];
+    const segId: WallSegmentId = validIds.includes(parsed.segmentId) ? parsed.segmentId : 'full';
+    return {
+      segmentId: segId,
+      label: typeof parsed.label === 'string' && parsed.label.trim() ? parsed.label : 'Celá cesta',
+      startTrigger: parsed.startTrigger === 'hand' ? 'hand' : 'foot',
+      headphoneStart: parsed.headphoneStart === true,
+    };
+  } catch {
+    return DEFAULT_WALL_SEGMENT_CONFIG;
+  }
+}
+
+export function saveWallSegmentConfig(config: WallSegmentConfig): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(WALL_SEGMENT_KEY, JSON.stringify(config));
   } catch {
     // ignore
   }

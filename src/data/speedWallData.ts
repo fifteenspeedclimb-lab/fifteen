@@ -5,7 +5,7 @@ export const ADULT_HOLDS_OUTLINE: HoldCoordinate[] = [
   { id: 1, holdNumber: 1, x: 42, y: 5.5, section: 1, type: 'hand', name: 'Start Hold L (Adult)', gridPanel: 'sn1', gridRow: 7, gridCol: 'L', keyCue: 'Levá ruka start, otevřená ramena' },
   { id: 2, holdNumber: 2, x: 58, y: 8.2, section: 1, type: 'hand', name: 'Start Hold R (Adult)', gridPanel: 'dx1', gridRow: 9, gridCol: 'E', keyCue: 'Pravá ruka start, tah ze země' },
   { id: 3, holdNumber: 3, x: 44, y: 13.0, section: 1, type: 'hand', name: 'Hold 3 (Hop)', gridPanel: 'sn2', gridRow: 3, gridCol: 'M', keyCue: 'Boky těsně u stěny' },
-  { id: 4, holdNumber: 4, x: 56, y: 17.5, section: 1, type: 'hand', name: 'Hold 4 (Pivot)', gridPanel: 'dx2', gridRow: 7, gridCol: 'D', keyCue: 'Plynulý přehmata bez zastavení' },
+  { id: 4, holdNumber: 4, x: 56, y: 17.5, section: 1, type: 'hand', name: 'Hold 4 (Pivot)', gridPanel: 'dx2', gridRow: 7, gridCol: 'D', keyCue: 'Plynulý přehmat bez zastavení' },
   { id: 5, holdNumber: 5, x: 38, y: 22.0, section: 1, type: 'hand', name: 'Hold 5 (Reach)', gridPanel: 'sn3', gridRow: 2, gridCol: 'I', keyCue: 'Dlouhý krok levou nohou' },
   { id: 6, holdNumber: 6, x: 62, y: 26.8, section: 1, type: 'hand', name: 'Hold 6 (Gate 1)', gridPanel: 'dx3', gridRow: 6, gridCol: 'F', keyCue: 'Zatížení pravého hamstringu' },
   { id: 7, holdNumber: 7, x: 48, y: 32.5, section: 1, type: 'hand', name: 'Hold 7 (5m Gate)', gridPanel: 'sn3', gridRow: 10, gridCol: 'M', keyCue: 'První kontrolní bod 5 m' },
@@ -19,7 +19,7 @@ export const ADULT_HOLDS_OUTLINE: HoldCoordinate[] = [
   { id: 14, holdNumber: 14, x: 46, y: 68.0, section: 2, type: 'hand', name: 'Hold 14 (10m Gate)', gridPanel: 'sn6', gridRow: 8, gridCol: 'M', keyCue: 'Druhý mezičas: výška 10 m' },
 
   { id: 15, holdNumber: 15, x: 38, y: 74.0, section: 3, type: 'hand', name: 'Hold 15 (Sprint)', gridPanel: 'sn7', gridRow: 2, gridCol: 'I', keyCue: 'Maximální frekvence kroků' },
-  { id: 16, holdNumber: 16, x: 61, y: 79.5, section: 3, type: 'hand', name: 'Hold 16 (Cadence Peak)', gridPanel: 'dx7', gridRow: 6, gridCol: 'F', keyCue: 'Nejrychlejší přehmata' },
+  { id: 16, holdNumber: 16, x: 61, y: 79.5, section: 3, type: 'hand', name: 'Hold 16 (Cadence Peak)', gridPanel: 'dx7', gridRow: 6, gridCol: 'F', keyCue: 'Nejrychlejší přehmaty' },
   { id: 17, holdNumber: 17, x: 45, y: 84.5, section: 3, type: 'hand', name: 'Hold 17 (Pre-Dyno)', gridPanel: 'sn8', gridRow: 1, gridCol: 'M', keyCue: 'Příprava na finální odraz' },
   { id: 18, holdNumber: 18, x: 56, y: 89.0, section: 3, type: 'hand', name: 'Hold 18 (Launch Platform)', gridPanel: 'dx8', gridRow: 4, gridCol: 'D', keyCue: 'Komprese do odrazu' },
   { id: 19, holdNumber: 19, x: 42, y: 93.5, section: 3, type: 'hand', name: 'Hold 19 (Guide)', gridPanel: 'sn8', gridRow: 7, gridCol: 'L', keyCue: 'Vodicí chyt před dohmatem' },
@@ -35,14 +35,14 @@ export const YOUTH_U15_EXACT_HOLDS: HoldCoordinate[] = [
   { id: 102, holdNumber: 2, x: 44, y: 6.8, section: 1, type: 'hand', name: 'Start L (U15)', color: 'green', gridPanel: 'sn1', gridRow: 7, gridCol: 'M', keyCue: 'Základní levý startovní chyt U15' },
   { id: 103, holdNumber: 3, x: 56, y: 8.5, section: 1, type: 'hand', name: 'Start R (U15)', color: 'green', gridPanel: 'dx1', gridRow: 9, gridCol: 'D', keyCue: 'Startovní pravá ruka' },
   { id: 104, holdNumber: 4, x: 60, y: 10.0, section: 1, type: 'hand', name: 'Chyt 4 (U15 Odraz)', color: 'green', gridPanel: 'dx1', gridRow: 10, gridCol: 'F', keyCue: 'Rychlý odraz a přenesení těžiště' },
-  { id: 105, holdNumber: 5, x: 52, y: 14.5, section: 1, type: 'hand', name: 'Chyt 5 (U15)', color: 'green', gridPanel: 'dx2', gridRow: 4, gridCol: 'B', keyCue: 'Přehmata podél pravé osy' },
+  { id: 105, holdNumber: 5, x: 52, y: 14.5, section: 1, type: 'hand', name: 'Chyt 5 (U15)', color: 'green', gridPanel: 'dx2', gridRow: 4, gridCol: 'B', keyCue: 'Přehmaty podél pravé osy' },
   { id: 106, holdNumber: 6, x: 44, y: 16.0, section: 1, type: 'foot', name: 'Stup 6 (U15)', color: 'green', gridPanel: 'sn2', gridRow: 5, gridCol: 'L', keyCue: 'Podpora levé nohy u obrysu dospělého chytu' },
-  { id: 107, holdNumber: 7, x: 42, y: 21.0, section: 1, type: 'hand', name: 'Chyt 7 (U15 Brána 1)', color: 'green', gridPanel: 'sn3', gridRow: 2, gridCol: 'L', keyCue: 'Kontrolní bod úseku 1 (3.3m)' },
+  { id: 107, holdNumber: 7, x: 42, y: 21.0, section: 1, type: 'hand', name: 'Chyt 7 (U15 Brána 1)', color: 'green', gridPanel: 'sn3', gridRow: 2, gridCol: 'L', keyCue: 'Vstup do spodní střední pasáže' },
 
   { id: 108, holdNumber: 8, x: 45, y: 25.5, section: 2, type: 'hand', name: 'Chyt 8 (U15)', color: 'green', gridPanel: 'sn3', gridRow: 6, gridCol: 'M', keyCue: 'Náběh do středové části stěny' },
   { id: 109, holdNumber: 9, x: 48, y: 27.0, section: 2, type: 'hand', name: 'Chyt 9 (U15 Dyno Prep)', color: 'green', gridPanel: 'dx3', gridRow: 8, gridCol: 'A', keyCue: 'Středový tah před přechodem' },
   { id: 110, holdNumber: 10, x: 44, y: 34.0, section: 2, type: 'hand', name: 'Chyt 10 (U15)', color: 'green', gridPanel: 'sn4', gridRow: 3, gridCol: 'L', keyCue: 'Podpora u dospělého chytu 8' },
-  { id: 111, holdNumber: 11, x: 53, y: 41.5, section: 2, type: 'hand', name: 'Chyt 11 (U15 Brána 2)', color: 'green', gridPanel: 'dx4', gridRow: 10, gridCol: 'B', keyCue: 'Kontrolní bod úseku 2 (6.6m)' },
+  { id: 111, holdNumber: 11, x: 53, y: 41.5, section: 2, type: 'hand', name: 'Chyt 11 (U15 Brána 2)', color: 'green', gridPanel: 'dx4', gridRow: 10, gridCol: 'B', keyCue: 'Přechod za polovinu 10m trati' },
 
   { id: 112, holdNumber: 12, x: 43, y: 49.0, section: 3, type: 'hand', name: 'Chyt 12 (U15 Akcelerace)', color: 'green', gridPanel: 'sn6', gridRow: 10, gridCol: 'M', keyCue: 'Finální akcelerace do finiše' },
   { id: 113, holdNumber: 13, x: 50, y: 55.5, section: 3, type: 'hand', name: 'Chyt 13 (U15 Předcíl)', color: 'green', gridPanel: 'dx7', gridRow: 1, gridCol: 'A', keyCue: 'Vodicí chyt před dohmatem' },
@@ -66,7 +66,7 @@ export const YOUTH_U13_EXACT_HOLDS: HoldCoordinate[] = [
   { id: 209, holdNumber: 9, x: 53, y: 17.5, section: 1, type: 'hand', name: 'Chyt 9 (U13 Mezichyt)', color: 'orange', isIntermediate: true, gridPanel: 'dx2', gridRow: 6, gridCol: 'B', keyCue: 'Oranžový mezichyt pro menší vzrůst' },
 
   // Panel 3
-  { id: 210, holdNumber: 10, x: 42, y: 21.0, section: 1, type: 'hand', name: 'Chyt 10 (U13)', color: 'green', gridPanel: 'sn3', gridRow: 2, gridCol: 'L', keyCue: 'První kontrolní brána 3.3m' },
+  { id: 210, holdNumber: 10, x: 42, y: 21.0, section: 1, type: 'hand', name: 'Chyt 10 (U13)', color: 'green', gridPanel: 'sn3', gridRow: 2, gridCol: 'L', keyCue: 'Vstup do spodní střední pasáže' },
   { id: 211, holdNumber: 11, x: 50, y: 23.5, section: 2, type: 'hand', name: 'Chyt 11 (U13 Mezichyt)', color: 'orange', isIntermediate: true, gridPanel: 'dx3', gridRow: 3, gridCol: 'A', keyCue: 'Oranžový mezichyt na ose' },
   { id: 212, holdNumber: 12, x: 45, y: 25.5, section: 2, type: 'hand', name: 'Chyt 12 (U13)', color: 'green', gridPanel: 'sn3', gridRow: 6, gridCol: 'M', keyCue: 'Plynulý krok' },
   { id: 213, holdNumber: 13, x: 48, y: 27.0, section: 2, type: 'hand', name: 'Chyt 13 (U13)', color: 'green', gridPanel: 'dx3', gridRow: 8, gridCol: 'A', keyCue: 'Středová sekvence' },
@@ -75,8 +75,8 @@ export const YOUTH_U13_EXACT_HOLDS: HoldCoordinate[] = [
   // Panel 4
   { id: 215, holdNumber: 15, x: 56, y: 32.5, section: 2, type: 'hand', name: 'Chyt 15 (U13 Mezichyt)', color: 'orange', isIntermediate: true, gridPanel: 'dx4', gridRow: 2, gridCol: 'C', keyCue: 'Oranžový mezichyt pro udržení tempa' },
   { id: 216, holdNumber: 16, x: 44, y: 34.0, section: 2, type: 'hand', name: 'Chyt 16 (U13)', color: 'green', gridPanel: 'sn4', gridRow: 3, gridCol: 'L', keyCue: 'Levý tah u dospělého chytu' },
-  { id: 217, holdNumber: 17, x: 53, y: 39.5, section: 2, type: 'hand', name: 'Chyt 17 (U13 Mezichyt)', color: 'orange', isIntermediate: true, gridPanel: 'dx4', gridRow: 8, gridCol: 'B', keyCue: 'Oranžový mezichyt před bránou 2' },
-  { id: 218, holdNumber: 18, x: 53, y: 41.5, section: 2, type: 'hand', name: 'Chyt 18 (U13 Brána 2)', color: 'green', gridPanel: 'dx4', gridRow: 10, gridCol: 'B', keyCue: 'Kontrolní bod 6.6m' },
+  { id: 217, holdNumber: 17, x: 53, y: 39.5, section: 2, type: 'hand', name: 'Chyt 17 (U13 Mezichyt)', color: 'orange', isIntermediate: true, gridPanel: 'dx4', gridRow: 8, gridCol: 'B', keyCue: 'Oranžový mezichyt před středem trati' },
+  { id: 218, holdNumber: 18, x: 53, y: 41.5, section: 2, type: 'hand', name: 'Chyt 18 (U13 Brána 2)', color: 'green', gridPanel: 'dx4', gridRow: 10, gridCol: 'B', keyCue: 'Přechod za polovinu 10m trati' },
 
   // Panel 5
   { id: 219, holdNumber: 19, x: 46, y: 44.0, section: 3, type: 'hand', name: 'Chyt 19 (U13 Mezichyt)', color: 'orange', isIntermediate: true, gridPanel: 'sn5', gridRow: 2, gridCol: 'M', keyCue: 'Oranžový mezichyt na přechodu' },
@@ -239,7 +239,7 @@ export const SECTION_METRICS = [
     title: 'Úsek 1: Start & náběh',
     distanceAdult: '0–5 m',
     distanceYouth: '0–3.3 m',
-    description: 'Startovní reakce z podložky, komprese těla ke stěně a první přehmata.',
+    description: 'Startovní reakce z podložky, komprese těla ke stěně a první přehmaty.',
     wrMale: '1.46s (15m)',
     wrFemale: '1.95s (15m)',
     cruxCue: 'Udržet boky do 10 cm od stěny při druhém kroku.',

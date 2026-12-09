@@ -1,7 +1,7 @@
 import React from 'react';
 import { Settings, BookOpen } from 'lucide-react';
 import { RouteCategory } from '../types/climbing';
-import { Language, TRANSLATIONS } from '../utils/i18n';
+import { Language, TRANSLATIONS, pickLang } from '../utils/i18n';
 import { FifteenLogo } from './FifteenLogo';
 
 import { UserProfile } from '../utils/storage';
@@ -45,7 +45,12 @@ export const TopBar: React.FC<TopBarProps> = ({
           <button
             type="button"
             onClick={cycleCategory}
-            title={lang === 'cs' ? 'Kliknutím přepnete kategorii tratě (15m / 10m U15 / 10m U13)' : 'Click to switch route category'}
+            title={pickLang(
+              lang,
+              'Kliknutím přepnete kategorii tratě (15m / 10m U15 / 10m U13)',
+              'Click to switch route category (15m / 10m U15 / 10m U13)',
+              'Klicken, um Streckenkategorie zu wechseln (15m / 10m U15 / 10m U13)'
+            )}
             className="h-9 flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] font-bold text-slate-200 transition-colors shrink-0 whitespace-nowrap"
           >
             <span className="text-red-500 font-black">
@@ -123,8 +128,13 @@ export const TopBar: React.FC<TopBarProps> = ({
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0 z-10">
           <button
             onClick={onOpenAuth}
-            aria-label="Profil lezce a přepínač účtů"
-            title={`Aktivní lezec: ${userProfile?.name || 'Lezec'} (${userProfile?.nationalityCode || 'CZE'}) – Kliknutím přepnete lezce`}
+            aria-label={pickLang(lang, 'Profil lezce a přepínač účtů', 'Climber profile and account switcher', 'Kletterer-Profil und Kontowechsel')}
+            title={pickLang(
+              lang,
+              `Aktivní lezec: ${userProfile?.name || 'Lezec'} (${userProfile?.nationalityCode || 'CZE'}) – Kliknutím přepnete lezce`,
+              `Active climber: ${userProfile?.name || 'Climber'} (${userProfile?.nationalityCode || 'CZE'}) – Click to switch climber`,
+              `Aktiver Kletterer: ${userProfile?.name || 'Kletterer'} (${userProfile?.nationalityCode || 'CZE'}) – Klicken zum Wechseln`
+            )}
             className="h-9 min-w-[44px] px-2 sm:px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-bold text-slate-200 hover:text-white bg-slate-900 border border-slate-800 hover:border-red-500/50 transition-all active:scale-95 shadow-sm group shrink-0"
           >
             <div
@@ -135,7 +145,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             </div>
             <span className="text-sm leading-none shrink-0">{userProfile?.flagEmoji || '🇨🇿'}</span>
             <span className="hidden sm:inline max-w-[90px] truncate text-[11px] font-bold text-slate-200 group-hover:text-white">
-              {userProfile?.name ? userProfile.name.split(' ')[0] : (lang === 'cs' ? 'Lezec' : 'Climber')}
+              {userProfile?.name ? userProfile.name.split(' ')[0] : pickLang(lang, 'Lezec', 'Climber', 'Kletterer')}
             </span>
           </button>
 
@@ -151,8 +161,8 @@ export const TopBar: React.FC<TopBarProps> = ({
 
           <button
             onClick={onOpenSettings}
-            aria-label="Nastavení aplikace"
-            title="Nastavení aplikace"
+            aria-label={pickLang(lang, 'Nastavení aplikace', 'App settings', 'App-Einstellungen')}
+            title={pickLang(lang, 'Nastavení aplikace', 'App settings', 'App-Einstellungen')}
             className="w-9 h-9 min-w-[36px] rounded-xl flex items-center justify-center text-slate-200 hover:text-red-400 bg-slate-900 border border-slate-800 transition-all active:scale-95 shadow-sm shrink-0"
           >
             <Settings className="w-4 h-4" />

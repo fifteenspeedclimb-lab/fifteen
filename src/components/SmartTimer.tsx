@@ -39,7 +39,8 @@ import {
   Users,
   ChevronDown,
   UserPlus,
-  Loader2
+  Loader2,
+  Headphones
 } from 'lucide-react';
 import {
   playIFSCPrepTone,
@@ -47,7 +48,12 @@ import {
   playSplitChime,
   playFinishFanfare,
   playFalseStartAlarm,
+  playPaceDeltaTone,
   speakIFSCCommand,
+  speakCoachCue,
+  isTtsSpeaking,
+  startHeadphoneRemoteControl,
+  stopHeadphoneRemoteControl,
   getStoredAudioSettings,
 } from '../utils/audio';
 import {
@@ -56,10 +62,12 @@ import {
   VideoTimingMeta,
   VideoCalibrationLines,
   RecordedPoseSample,
+  WallSegmentConfig,
 } from '../types/climbing';
 import {
   saveRun,
   getStoredRuns,
+  getBestTimeForCategory,
   getUserProfile,
   getAllProfiles,
   setActiveProfileId,
@@ -71,9 +79,19 @@ import {
   AppSettings,
   VideoTimeOverlayMode,
   getAppSettings,
+  SoloGhostConfig,
+  saveSoloConfig,
+  DEFAULT_WALL_SEGMENT_CONFIG,
+  getWallSegmentConfig,
+  saveWallSegmentConfig,
 } from '../utils/storage';
+import {
+  saveVideoToVault,
+  markVideoDownloadedInVault,
+  deleteVideoFromVault,
+} from '../utils/videoVault';
 import { ROUTE_DEFINITIONS } from '../data/speedWallData';
-import { Language, TRANSLATIONS } from '../utils/i18n';
+import { Language, TRANSLATIONS, pickLang } from '../utils/i18n';
 
 export interface CategoryCalibration {
   finishY: number; // percentage from top (e.g. 6% for 15m, 38% for U15/U13)
@@ -164,6 +182,12 @@ interface SmartTimerProps {
   lang: Language;
   userProfile?: UserProfile;
   appSettings?: AppSettings;
+  soloConfig?: SoloGhostConfig;
+  onSoloConfigChange?: (config: SoloGhostConfig) => void;
+  soloLaunchNonce?: number;
+  wallSegmentConfig?: WallSegmentConfig;
+  onWallSegmentChange?: (config: WallSegmentConfig) => void;
+  segmentLaunchNonce?: number;
   onProfileSwitched?: (profile: UserProfile) => void;
   onDeleteRun?: (runId: string) => void;
 }
@@ -226,6 +250,12 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   lang,
   userProfile,
   appSettings,
+  soloConfig,
+  onSoloConfigChange,
+  soloLaunchNonce = 0,
+  wallSegmentConfig,
+  onWallSegmentChange,
+  segmentLaunchNonce = 0,
   onProfileSwitched,
   onDeleteRun,
 }) => {
@@ -234,8 +264,13 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   const t = TRANSLATIONS[lang];
   const routeDef = ROUTE_DEFINITIONS[currentCategory];
 
-  // Unified Pre-configured Settings (controlled from SettingsModal)
-  const recordVideoOnRun = effectiveSettings.recordVideoOnRun;
+  const isSoloEnabled = Boolean(soloConfig?.enabled);
+  const activeSegment = wallSegmentConfig || getWallSegmentConfig();
+  const isSegmentTraining = activeSegment.segmentId !== 'full';
+  const isFlyingHandStart = isSegmentTraining && activeSegment.startTrigger === 'hand';
+
+  // Unified Pre-configured Settings (always record video when Solo Auto-Record is enabled)
+  const recordVideoOnRun = effectiveSettings.recordVideoOnRun || Boolean(soloConfig?.enabled && soloConfig.autoRecordVideo);
   const videoTargetFps = effectiveSettings.videoFps;
   const includePoseInVideo = effectiveSettings.includePoseInVideo;
   const videoTimeMode = effectiveSettings.videoTimeMode;
@@ -244,7 +279,8 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   const ifscStartWithCamera = effectiveSettings.ifscStartWithCamera;
   const sensitivityPreset = effectiveSettings.sensitivityPreset;
   const showGuides = effectiveSettings.showGuides;
-  const cameraFit = effectiveSettings.cameraFit;
+  const maxCameraFov = effectiveSettings.maxCameraFov !== false;
+  const cameraFit = maxCameraFov ? 'contain' : effectiveSettings.cameraFit;
   const showTimerHints = effectiveSettings.showTimerHints;
 
   // Quick 1-Tap Climber Switcher
@@ -285,26 +321,41 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     'save' | 'delete' | 'restart' | 'exit' | 'need_two_fingers' | null
   >(null);
 
-  // Per-category Horizontal Trigger Lines (Bottom Foot, 5m/3.3m Split 1, 10m/6.6m Split 2, Top Finish Hand)
+  // Per-category Horizontal Trigger Lines: ONLY Bottom (Start) and Top (Finish) are calibrated; splits are auto-computed!
   const [calibrations, setCalibrations] = useState<Record<RouteCategory, CategoryCalibration>>(getStoredCalibrations);
   const [isCalibrating, setIsCalibrating] = useState<boolean>(false);
   const [calibrationSavedToast, setCalibrationSavedToast] = useState<string | null>(null);
 
-  // Active line coordinates dynamically derived from active category
+  const isYouthRoute = currentCategory === 'youth_u15' || currentCategory === 'youth_u13';
   const activeCalibration = calibrations[currentCategory] || DEFAULT_CATEGORY_CALIBRATIONS[currentCategory];
-  const finishZoneY = activeCalibration.finishY;
-  const split2ZoneY = activeCalibration.split2Y ?? (currentCategory === 'adults_15m' ? 32 : 53);
-  const split1ZoneY = activeCalibration.split1Y ?? (currentCategory === 'adults_15m' ? 58 : 68);
   const startZoneY = activeCalibration.startY;
+  const finishZoneY = Math.min(startZoneY - 12, activeCalibration.finishY);
 
-  // Active inline long-press editor & live drag state
-  const [editingLine, setEditingLine] = useState<'foot' | 'split1' | 'split2' | 'hand' | null>(null);
-  const [draggingLine, setDraggingLine] = useState<'foot' | 'split1' | 'split2' | 'hand' | null>(null);
+  // Split gate structure:
+  // - Full 15m wall: 2 auto-calculated splits (5m = 1/3 up, 10m = 2/3 up)
+  // - Full 10m wall (or 0-10m segment): ONLY 1 auto-calculated split (5m = 1/2 midpoint)
+  // - Shorter / flying segments: 0 intermediate splits (pure Start -> Finish)
+  const hasSplit1Gate =
+    activeSegment.segmentId === 'full' || (!isYouthRoute && activeSegment.segmentId === '0_10');
+  const hasSplit2Gate = activeSegment.segmentId === 'full' && !isYouthRoute;
+
+  const split1ZoneY = hasSplit2Gate
+    ? Math.round(startZoneY - (startZoneY - finishZoneY) / 3)
+    : Math.round((startZoneY + finishZoneY) / 2);
+  const split2ZoneY = Math.round(startZoneY - ((startZoneY - finishZoneY) * 2) / 3);
+
+  // Active inline long-press editor & live drag state (ONLY bottom 'foot' & top 'hand' lines)
+  const [editingLine, setEditingLine] = useState<'foot' | 'hand' | null>(null);
+  const [draggingLine, setDraggingLine] = useState<'foot' | 'hand' | null>(null);
 
   // Video saving feedback & background queue state
   const [videoShareFeedback, setVideoShareFeedback] = useState<string | null>(null);
   const [showCloudPicker, setShowCloudPicker] = useState<boolean>(false);
   const [actualCameraFps, setActualCameraFps] = useState<number | null>(null);
+  const [cameraFovBadge, setCameraFovBadge] = useState<string | null>(null);
+  const [soloPrepRemainingSec, setSoloPrepRemainingSec] = useState<number>(0);
+  const [soloRestRemainingSec, setSoloRestRemainingSec] = useState<number>(0);
+  const [soloVoiceStatus, setSoloVoiceStatus] = useState<'off' | 'listening' | 'unsupported'>('off');
   const [isPostRollRecording, setIsPostRollRecording] = useState<boolean>(false);
   const [postRollRemainingSec, setPostRollRemainingSec] = useState<number>(0);
   const [bgExportUi, setBgExportUi] = useState<{
@@ -318,11 +369,20 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       mimeType: string;
       run: SpeedRun;
     } | null;
+    readyDownloads: {
+      id: string;
+      runId: string;
+      filename: string;
+      blob: Blob;
+      mimeType: string;
+      run: SpeedRun;
+    }[];
   }>({
     pendingCount: 0,
     activeLabel: null,
     finishedToast: null,
     readyShareJob: null,
+    readyDownloads: [],
   });
   const [videoBoxRect, setVideoBoxRect] = useState<{ left: number; top: number; width: number; height: number }>({
     left: 0,
@@ -368,10 +428,10 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       setClimberProfiles(getAllProfiles());
       setShowClimberSwitcher(false);
       onProfileSwitched?.(switched);
-      setCalibrationSavedToast(`🧗 Lezec: ${switched.flagEmoji || ''} ${switched.name}`);
+      setCalibrationSavedToast(`🧗 ${pickLang(lang, 'Lezec', 'Climber', 'Kletterer')}: ${switched.flagEmoji || ''} ${switched.name}`);
       setTimeout(() => setCalibrationSavedToast(null), 2000);
     },
-    [onProfileSwitched]
+    [onProfileSwitched, lang]
   );
 
   const handleQuickCreateClimber = useCallback(
@@ -387,10 +447,10 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       setClimberProfiles(getAllProfiles());
       setShowClimberSwitcher(false);
       onProfileSwitched?.(created);
-      setCalibrationSavedToast(`✓ Přidán a přepnut: ${created.name}`);
+      setCalibrationSavedToast(`✓ ${pickLang(lang, 'Přidán a přepnut', 'Added & switched', 'Hinzugefügt & gewechselt')}: ${created.name}`);
       setTimeout(() => setCalibrationSavedToast(null), 2200);
     },
-    [newClimberName, currentCategory, onProfileSwitched]
+    [newClimberName, currentCategory, onProfileSwitched, lang]
   );
 
   // Calibration updater methods
@@ -414,7 +474,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   };
 
   const updateCalibration = (
-    field: 'finishY' | 'startY' | 'split1Y' | 'split2Y' | 'footPadX' | 'handPadX',
+    field: 'finishY' | 'startY' | 'footPadX' | 'handPadX',
     delta: number
   ) => {
     setCalibrations((prev) => {
@@ -423,20 +483,12 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       const minVal =
         field === 'finishY'
           ? 2
-          : field === 'split2Y'
-          ? 12
-          : field === 'split1Y'
-          ? 25
           : field === 'startY'
-          ? 55
+          ? Math.max(40, Number(current.finishY ?? 6) + 12)
           : 10;
       const maxVal =
         field === 'finishY'
-          ? 60
-          : field === 'split2Y'
-          ? 75
-          : field === 'split1Y'
-          ? 85
+          ? Math.min(75, Number(current.startY ?? 82) - 12)
           : field === 'startY'
           ? 95
           : 90;
@@ -470,14 +522,28 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       }
       return updated;
     });
-    setCalibrationSavedToast(`Obnoveno výchozí pro ${categoryName}`);
+    setCalibrationSavedToast(
+      pickLang(
+        lang,
+        `Obnoveno výchozí pro ${categoryName}`,
+        `Defaults restored for ${categoryName}`,
+        `Standardwerte für ${categoryName} wiederhergestellt`
+      )
+    );
     setTimeout(() => setCalibrationSavedToast(null), 2500);
   };
 
   const saveCalibrationExplicit = () => {
     try {
       localStorage.setItem(CALIBRATION_STORAGE_KEY, JSON.stringify(calibrations));
-      setCalibrationSavedToast(`Kalibrace pro ${categoryName} uložena!`);
+      setCalibrationSavedToast(
+        pickLang(
+          lang,
+          `Kalibrace pro ${categoryName} uložena!`,
+          `Calibration for ${categoryName} saved!`,
+          `Kalibrierung für ${categoryName} gespeichert!`
+        )
+      );
       setTimeout(() => setCalibrationSavedToast(null), 2500);
     } catch {
       // ignore
@@ -510,18 +576,33 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     }
   };
 
-  const getLineToastLabel = (line: 'foot' | 'split1' | 'split2' | 'hand', val: number) => {
-    if (line === 'foot') return `🟢 Start – Noha nastaven na ${val}%`;
-    if (line === 'hand') return `🔴 Cíl – Ruka nastaven na ${val}%`;
-    if (line === 'split1') return `🔵 Mezičas 1 (${isYouthCategory ? '3.3m' : '5m'}) nastaven na ${val}%`;
-    return `🟣 Mezičas 2 (${isYouthCategory ? '6.6m' : '10m'}) nastaven na ${val}%`;
+  const getLineToastLabel = (line: 'foot' | 'hand', val: number) => {
+    if (line === 'foot') {
+      return isFlyingHandStart
+        ? pickLang(
+            lang,
+            `🔵 Spodní start úseku (Ruka) nastaven na ${val}%`,
+            `🔵 Bottom segment start (Hand) set to ${val}%`,
+            `🔵 Unterer Abschnittsstart (Hand) auf ${val}% gesetzt`
+          )
+        : pickLang(
+            lang,
+            `🟢 Spodní linie (Start – Noha) nastavena na ${val}%`,
+            `🟢 Bottom line (Start – Foot) set to ${val}%`,
+            `🟢 Untere Linie (Start – Fuß) auf ${val}% gesetzt`
+          );
+    }
+    return pickLang(
+      lang,
+      `🔴 Horní linie (Cíl – Ruka) nastavena na ${val}%`,
+      `🔴 Top line (Finish – Hand) set to ${val}%`,
+      `🔴 Obere Linie (Ziel – Hand) auf ${val}% gesetzt`
+    );
   };
 
-  const getLinePercentValue = (line: 'foot' | 'split1' | 'split2' | 'hand') => {
+  const getLinePercentValue = (line: 'foot' | 'hand') => {
     if (line === 'foot') return startZoneY;
-    if (line === 'hand') return finishZoneY;
-    if (line === 'split1') return split1ZoneY;
-    return split2ZoneY;
+    return finishZoneY;
   };
 
   const clearLongPressTimer = () => {
@@ -532,9 +613,9 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     longPressMetaRef.current = null;
   };
 
-  // Direct Touch/Pointer Dragging on AI Kamera Lines (with 280ms Long-Press Activation)
+  // Direct Touch/Pointer Dragging on Bottom & Top AI Kamera Lines (with 280ms Long-Press Activation)
   const handleLinePointerDown = (
-    line: 'foot' | 'split1' | 'split2' | 'hand',
+    line: 'foot' | 'hand',
     e: React.PointerEvent<HTMLDivElement>
   ) => {
     if (!isAiCameraMode || isRunning || isPickingClimber) return;
@@ -587,7 +668,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   };
 
   const handleLinePointerMove = (
-    line: 'foot' | 'split1' | 'split2' | 'hand',
+    line: 'foot' | 'hand',
     e: React.PointerEvent<HTMLDivElement>
   ) => {
     if (draggingLine === line && lineDragBoxRef.current) {
@@ -596,13 +677,11 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       const rawPct = Math.round(((e.clientY - boxRect.top) / Math.max(1, boxRect.height)) * 100);
 
       if (line === 'foot') {
-        updateCalibrationField('startY', Math.min(95, Math.max(55, rawPct)));
-      } else if (line === 'hand') {
-        updateCalibrationField('finishY', Math.min(60, Math.max(2, rawPct)));
-      } else if (line === 'split1') {
-        updateCalibrationField('split1Y', Math.min(85, Math.max(25, rawPct)));
+        const minStart = Math.max(40, finishZoneY + 12);
+        updateCalibrationField('startY', Math.min(95, Math.max(minStart, rawPct)));
       } else {
-        updateCalibrationField('split2Y', Math.min(75, Math.max(12, rawPct)));
+        const maxFinish = Math.min(75, startZoneY - 12);
+        updateCalibrationField('finishY', Math.min(maxFinish, Math.max(2, rawPct)));
       }
       return;
     }
@@ -618,7 +697,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   };
 
   const handleLinePointerUp = (
-    line: 'foot' | 'split1' | 'split2' | 'hand',
+    line: 'foot' | 'hand',
     e: React.PointerEvent<HTMLDivElement>
   ) => {
     clearLongPressTimer();
@@ -650,17 +729,26 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     setIsPickingClimber(false);
     prevFootYRef.current = null;
     footArmedBelowLineRef.current = false;
-    setCalibrationSavedToast('🔒 Lezec zafixován — kolemjdoucí budou ignorováni');
+    setCalibrationSavedToast(
+      pickLang(
+        lang,
+        '🔒 Lezec zafixován — kolemjdoucí budou ignorováni',
+        '🔒 Climber locked — passersby will be ignored',
+        '🔒 Kletterer fixiert — Passanten werden ignoriert'
+      )
+    );
     setTimeout(() => setCalibrationSavedToast(null), 2500);
-  }, []);
+  }, [lang]);
 
   const unlockClimber = useCallback(() => {
     lockedClimberRef.current = null;
     setLockedClimber(null);
     setIsPickingClimber(false);
-    setCalibrationSavedToast('🔓 Fixace lezce zrušena');
+    setCalibrationSavedToast(
+      pickLang(lang, '🔓 Fixace lezce zrušena', '🔓 Climber lock released', '🔓 Fixierung aufgehoben')
+    );
     setTimeout(() => setCalibrationSavedToast(null), 1800);
-  }, []);
+  }, [lang]);
 
   // Viewfinder Click: handles climber tap-to-lock, closing active line editor, or starts/stops timer
   const handleViewfinderClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -785,6 +873,13 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     }
 
     const fallbackRawBlob = async () => {
+      if (savedMem?.rawBlob && savedMem.rawBlob.size > 0) {
+        const mime = savedMem.rawBlob.type || 'video/webm';
+        const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+        const res = { blob: savedMem.rawBlob, ext, mimeType: mime };
+        exportedVideoCacheRef.current = { key: cacheKey, result: res };
+        return res;
+      }
       try {
         const resp = await fetch(resolvedVideoUrl);
         const raw = await resp.blob();
@@ -1031,9 +1126,9 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               }
               ctx.restore();
             }
-            drawPoseDot(sample.hands.x, sample.hands.y, '#ef4444', 'Ruka', minDim);
-            drawPoseDot(sample.body.x, sample.body.y, '#3b82f6', 'Tělo', minDim);
-            drawPoseDot(sample.foot.x, sample.foot.y, '#10b981', 'Noha', minDim);
+            drawPoseDot(sample.hands.x, sample.hands.y, '#ef4444', pickLang(lang, 'Ruka', 'Hand', 'Hand'), minDim);
+            drawPoseDot(sample.body.x, sample.body.y, '#3b82f6', pickLang(lang, 'Tělo', 'Body', 'Körper'), minDim);
+            drawPoseDot(sample.foot.x, sample.foot.y, '#10b981', pickLang(lang, 'Noha', 'Foot', 'Fuß'), minDim);
           }
         }
 
@@ -1074,7 +1169,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
         }
 
         const topLabel = isFinishedFrame
-          ? `${baseClimberLabel} · CÍL`
+          ? `${baseClimberLabel} · ${pickLang(lang, 'CÍL', 'FINISH', 'ZIEL')}`
           : isPreStart
           ? `${baseClimberLabel} · START`
           : baseClimberLabel;
@@ -1281,15 +1376,56 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     }
   };
 
+  const isIosDevice = () => {
+    if (typeof navigator === 'undefined') return false;
+    return (
+      /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+    );
+  };
+
+  const isMobileDevice = () => {
+    if (typeof navigator === 'undefined') return false;
+    return isIosDevice() || /Android|webOS|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
+  };
+
+  const hasActiveUserGesture = () => {
+    if (typeof navigator === 'undefined') return false;
+    const ua = (navigator as Navigator & { userActivation?: { isActive?: boolean } }).userActivation;
+    return Boolean(ua?.isActive);
+  };
+
+  const canAutoTriggerDownloadNow = () => {
+    if (typeof window === 'undefined') return false;
+    const inIframe = (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
+    if (isIosDevice()) return hasActiveUserGesture();
+    if (hasActiveUserGesture()) return true;
+    return !isMobileDevice() && !inIframe;
+  };
+
   const triggerBlobDownload = (blob: Blob, filename: string) => {
     const downloadUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = downloadUrl;
     link.download = filename;
+    link.rel = 'noopener';
+    link.style.display = 'none';
     document.body.appendChild(link);
     link.click();
-    document.body.removeChild(link);
-    setTimeout(() => URL.revokeObjectURL(downloadUrl), 4000);
+    setTimeout(() => {
+      try {
+        if (link.parentNode) link.parentNode.removeChild(link);
+      } catch {
+        // ignore
+      }
+    }, 1500);
+    setTimeout(() => URL.revokeObjectURL(downloadUrl), 60000);
   };
 
   const processExportQueue = useCallback(async () => {
@@ -1324,10 +1460,10 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               }
             : job.run;
 
-          if (!resolvedRun.videoUrl) {
+          if (!resolvedRun.videoUrl && !mem?.rawBlob) {
             setBgExportUi((prev) => ({
               ...prev,
-              finishedToast: `✓ Pokus ${jobLabel} uložen`,
+              finishedToast: `✓ ${pickLang(lang, 'Pokus', 'Attempt', 'Versuch')} ${jobLabel} ${pickLang(lang, 'uložen', 'saved', 'gespeichert')}`,
             }));
             setTimeout(() => {
               setBgExportUi((prev) =>
@@ -1347,26 +1483,70 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
           if (!exported) continue;
           const filename = buildVideoFilename(resolvedRun, exported.ext);
 
+          // Always store locally inside the phone's IndexedDB vault (never uploaded to any server)
+          const autoDownloadAllowed = job.action === 'download' && canAutoTriggerDownloadNow();
+          await saveVideoToVault({
+            runId: resolvedRun.id,
+            filename,
+            mimeType: exported.mimeType,
+            ext: exported.ext,
+            blob: exported.blob,
+            sizeBytes: exported.blob.size,
+            climberName: resolvedRun.climberName || pickLang(lang, 'Lezec', 'Climber', 'Kletterer'),
+            totalTime: resolvedRun.totalTime,
+            createdAt: resolvedRun.date || new Date().toISOString(),
+            downloadedToPhone: autoDownloadAllowed,
+          });
+
           if (job.action === 'download') {
-            triggerBlobDownload(exported.blob, filename);
-            setBgExportUi((prev) => ({
-              ...prev,
-              finishedToast: `✓ Uloženo na pozadí: ${filename}`,
-            }));
-            setTimeout(() => {
-              setBgExportUi((prev) =>
-                prev.finishedToast?.includes(filename) ? { ...prev, finishedToast: null } : prev
-              );
-            }, 3400);
+            if (autoDownloadAllowed) {
+              triggerBlobDownload(exported.blob, filename);
+              setBgExportUi((prev) => ({
+                ...prev,
+                finishedToast: `✓ ${pickLang(lang, 'Staženo do telefonu', 'Downloaded to device', 'Auf Gerät heruntergeladen')}: ${filename}`,
+              }));
+              setTimeout(() => {
+                setBgExportUi((prev) =>
+                  prev.finishedToast?.includes(filename) ? { ...prev, finishedToast: null } : prev
+                );
+              }, 3400);
+            } else {
+              // On mobile phones, delayed <a download> outside active user tap is blocked by Chrome/iOS Safari.
+              // Video is stored locally in phone IndexedDB — surface instant 1-tap Save to Phone / Gallery bar!
+              setBgExportUi((prev) => ({
+                ...prev,
+                readyDownloads: [
+                  ...prev.readyDownloads.filter((d) => d.runId !== resolvedRun.id),
+                  {
+                    id: job.id,
+                    runId: resolvedRun.id,
+                    filename,
+                    blob: exported.blob,
+                    mimeType: exported.mimeType,
+                    run: resolvedRun,
+                  },
+                ],
+              }));
+            }
           } else {
             const file = new File([exported.blob], filename, { type: exported.mimeType });
             let sharedOk = false;
-            if (typeof navigator !== 'undefined' && navigator.canShare && navigator.canShare({ files: [file] })) {
+            if (
+              hasActiveUserGesture() &&
+              typeof navigator !== 'undefined' &&
+              navigator.canShare &&
+              navigator.canShare({ files: [file] })
+            ) {
               try {
                 await navigator.share({
                   files: [file],
                   title: `Fifteen Speed Climbing - ${resolvedRun.totalTime.toFixed(3)}s`,
-                  text: `Výlez ${resolvedRun.climberName || 'lezce'} v čase ${resolvedRun.totalTime.toFixed(3)}s`,
+                  text: pickLang(
+                    lang,
+                    `Výlez ${resolvedRun.climberName || 'lezce'} v čase ${resolvedRun.totalTime.toFixed(3)}s`,
+                    `${resolvedRun.climberName || 'Climber'} climb in ${resolvedRun.totalTime.toFixed(3)}s`,
+                    `${resolvedRun.climberName || 'Kletterer'} Lauf in ${resolvedRun.totalTime.toFixed(3)}s`
+                  ),
                 });
                 sharedOk = true;
               } catch {
@@ -1377,7 +1557,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
             if (sharedOk) {
               setBgExportUi((prev) => ({
                 ...prev,
-                finishedToast: `☁️ Odesláno na Disk: ${filename}`,
+                finishedToast: `☁️ ${pickLang(lang, 'Odesláno na Disk', 'Sent to Drive', 'An Drive gesendet')}: ${filename}`,
               }));
               setTimeout(() => {
                 setBgExportUi((prev) =>
@@ -1385,7 +1565,6 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 );
               }, 3400);
             } else {
-              // User gesture likely expired during async encoding — keep ready for 1-tap share or download
               setBgExportUi((prev) => ({
                 ...prev,
                 readyShareJob: {
@@ -1418,6 +1597,13 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       if (!getStoredRuns().some((r) => r.id === run.id)) {
         saveRun(run);
       }
+      handledAutoSaveRunIdsRef.current.add(run.id);
+      if (
+        exportQueueRef.current.some((j) => j.run.id === run.id && j.action === action) ||
+        activeExportRunIdRef.current === run.id
+      ) {
+        return;
+      }
       const settingsNow = sensorStateRef.current;
       exportQueueRef.current.push({
         id: `exp-${run.id}-${Date.now()}`,
@@ -1438,7 +1624,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     [processExportQueue]
   );
 
-  // Save/Export in background AND immediately unlock UI so coach can switch climber & start next attempt!
+  // Save/Export locally to phone AND immediately unlock UI so coach can switch climber & start next attempt!
   const enqueueRunSaveAndReadyNext = useCallback(
     (action: 'download' | 'share', runOverride?: SpeedRun) => {
       const targetRun = runOverride || finishedRunRef.current;
@@ -1456,11 +1642,63 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
         : targetRun;
 
       const hasOrExpectsVideo = Boolean(
-        snapshotRun.videoUrl || postRollPromisesByRunRef.current.has(snapshotRun.id) || postRollActiveRef.current
+        snapshotRun.videoUrl ||
+          mem?.rawBlob ||
+          postRollPromisesByRunRef.current.has(snapshotRun.id) ||
+          postRollActiveRef.current
       );
 
+      let triggeredSyncDownload = false;
       if (hasOrExpectsVideo) {
-        enqueueVideoExport(snapshotRun, action);
+        const settingsNow = sensorStateRef.current;
+        const postRollPending = Boolean(
+          postRollPromisesByRunRef.current.has(snapshotRun.id) || postRollActiveRef.current
+        );
+        const poseTimeline = snapshotRun.poseTimeline || mem?.poseTimeline;
+        const hasPoseData = Boolean(
+          settingsNow.includePoseInVideo && poseTimeline && poseTimeline.length > 0
+        );
+        const expectedCacheKey = `${snapshotRun.id}_v6_${settingsNow.videoTargetFps}fps_${settingsNow.videoTimeMode}_${hasPoseData ? 'pose' : 'clean'}_${snapshotRun.totalTime.toFixed(3)}`;
+
+        // If user tapped Download and finalized blob is already synchronously available in RAM,
+        // trigger download IMMEDIATELY inside the active user tap so mobile browsers never block it!
+        if (action === 'download' && !postRollPending) {
+          let syncResult: { blob: Blob; ext: string; mimeType: string } | null = null;
+          if (exportedVideoCacheRef.current?.key === expectedCacheKey) {
+            syncResult = exportedVideoCacheRef.current.result;
+          } else if (settingsNow.videoTimeMode === 'none' && !hasPoseData && mem?.rawBlob) {
+            const mime = mem.rawBlob.type || 'video/webm';
+            const ext = mime.includes('mp4') ? 'mp4' : 'webm';
+            syncResult = { blob: mem.rawBlob, ext, mimeType: mime };
+            exportedVideoCacheRef.current = { key: expectedCacheKey, result: syncResult };
+          }
+
+          if (syncResult) {
+            if (!getStoredRuns().some((r) => r.id === snapshotRun.id)) {
+              saveRun(snapshotRun);
+            }
+            handledAutoSaveRunIdsRef.current.add(snapshotRun.id);
+            const filename = buildVideoFilename(snapshotRun, syncResult.ext);
+            triggerBlobDownload(syncResult.blob, filename);
+            void saveVideoToVault({
+              runId: snapshotRun.id,
+              filename,
+              mimeType: syncResult.mimeType,
+              ext: syncResult.ext,
+              blob: syncResult.blob,
+              sizeBytes: syncResult.blob.size,
+              climberName: snapshotRun.climberName || 'Lezec',
+              totalTime: snapshotRun.totalTime,
+              createdAt: snapshotRun.date || new Date().toISOString(),
+              downloadedToPhone: true,
+            });
+            triggeredSyncDownload = true;
+          }
+        }
+
+        if (!triggeredSyncDownload) {
+          enqueueVideoExport(snapshotRun, action);
+        }
       } else if (!getStoredRuns().some((r) => r.id === snapshotRun.id)) {
         saveRun(snapshotRun);
       }
@@ -1480,15 +1718,91 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       setVideoShareFeedback(null);
 
       showGestureFeedback(
-        hasOrExpectsVideo
+        triggeredSyncDownload
+          ? pickLang(
+              lang,
+              '📥 Stahování do telefonu spuštěno — další lezec může startovat!',
+              '📥 Device download started — next climber can start!',
+              '📥 Download gestartet — nächster Kletterer kann starten!'
+            )
+          : hasOrExpectsVideo
           ? action === 'share'
-            ? '☁️ Ukládá se na pozadí pro Disk — další lezec může startovat!'
-            : '💾 Ukládá se na pozadí — další lezec může startovat!'
-          : `✓ Pokus (${snapshotRun.totalTime.toFixed(3)}s) uložen — připraveno pro dalšího lezce`
+            ? pickLang(
+                lang,
+                '☁️ Připravuje se na pozadí pro Disk — další lezec může startovat!',
+                '☁️ Preparing in background for Drive — next climber can start!',
+                '☁️ Wird im Hintergrund für Drive vorbereitet — nächster Kletterer kann starten!'
+              )
+            : pickLang(
+                lang,
+                '🎬 Zpracovává se v telefonu na pozadí — další lezec může startovat!',
+                '🎬 Processing on device in background — next climber can start!',
+                '🎬 Wird auf Gerät im Hintergrund verarbeitet — nächster Kletterer kann starten!'
+              )
+          : pickLang(
+              lang,
+              `✓ Pokus (${snapshotRun.totalTime.toFixed(3)}s) uložen — připraveno pro dalšího lezce`,
+              `✓ Run (${snapshotRun.totalTime.toFixed(3)}s) saved — ready for next climber`,
+              `✓ Lauf (${snapshotRun.totalTime.toFixed(3)}s) gespeichert — bereit für nächsten Kletterer`
+            )
       );
     },
-    [enqueueVideoExport]
+    [enqueueVideoExport, lang]
   );
+
+  const handleSaveAllReadyDownloads = () => {
+    const items = bgExportUi.readyDownloads;
+    if (items.length === 0) return;
+    items.forEach((item, idx) => {
+      if (idx === 0) {
+        triggerBlobDownload(item.blob, item.filename);
+      } else {
+        setTimeout(() => triggerBlobDownload(item.blob, item.filename), idx * 250);
+      }
+      void markVideoDownloadedInVault(item.runId);
+    });
+    const label = items.length === 1 ? items[0].filename : `${items.length} ${pickLang(lang, 'videa', 'videos', 'Videos')}`;
+    setBgExportUi((prev) => ({
+      ...prev,
+      readyDownloads: [],
+      finishedToast: `📥 ${pickLang(lang, 'Stahování do telefonu spuštěno', 'Device download started', 'Geräte-Download gestartet')} (${label})`,
+    }));
+    setTimeout(() => {
+      setBgExportUi((prev) =>
+        prev.finishedToast?.includes(label) ? { ...prev, finishedToast: null } : prev
+      );
+    }, 3400);
+  };
+
+  const handleShareReadyDownloads = async () => {
+    const items = bgExportUi.readyDownloads;
+    if (items.length === 0) return;
+    const files = items.map((item) => new File([item.blob], item.filename, { type: item.mimeType }));
+    if (typeof navigator !== 'undefined' && navigator.canShare && navigator.canShare({ files })) {
+      try {
+        await navigator.share({
+          files,
+          title:
+            items.length === 1
+              ? `Fifteen Speed Climbing - ${items[0].run.totalTime.toFixed(3)}s`
+              : `Fifteen Speed Climbing (${items.length} ${pickLang(lang, 'videa', 'videos', 'Videos')})`,
+        });
+        items.forEach((item) => void markVideoDownloadedInVault(item.runId));
+        setBgExportUi((prev) => ({
+          ...prev,
+          readyDownloads: [],
+          finishedToast: `✓ ${pickLang(lang, 'Uloženo / Sdíleno', 'Saved / Shared', 'Gespeichert / Geteilt')} (${items.length})`,
+        }));
+        setTimeout(() => {
+          setBgExportUi((prev) => ({ ...prev, finishedToast: null }));
+        }, 3200);
+        return;
+      } catch {
+        // user cancelled or blocked
+      }
+    }
+    handleSaveAllReadyDownloads();
+  };
 
   const handleTriggerReadyShare = async () => {
     const ready = bgExportUi.readyShareJob;
@@ -1499,12 +1813,18 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
         await navigator.share({
           files: [file],
           title: `Fifteen Speed Climbing - ${ready.run.totalTime.toFixed(3)}s`,
-          text: `Výlez ${ready.run.climberName || 'lezce'} v čase ${ready.run.totalTime.toFixed(3)}s`,
+          text: pickLang(
+            lang,
+            `Výlez ${ready.run.climberName || 'lezce'} v čase ${ready.run.totalTime.toFixed(3)}s`,
+            `${ready.run.climberName || 'Climber'} climb in ${ready.run.totalTime.toFixed(3)}s`,
+            `${ready.run.climberName || 'Kletterer'} Lauf in ${ready.run.totalTime.toFixed(3)}s`
+          ),
         });
+        void markVideoDownloadedInVault(ready.run.id);
         setBgExportUi((prev) => ({
           ...prev,
           readyShareJob: null,
-          finishedToast: `☁️ Odesláno na Disk: ${ready.filename}`,
+          finishedToast: `☁️ ${pickLang(lang, 'Odesláno na Disk', 'Sent to Drive', 'An Drive gesendet')}: ${ready.filename}`,
         }));
         setTimeout(() => {
           setBgExportUi((prev) => ({ ...prev, finishedToast: null }));
@@ -1515,10 +1835,16 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       }
     }
     triggerBlobDownload(ready.blob, ready.filename);
+    void markVideoDownloadedInVault(ready.run.id);
     setBgExportUi((prev) => ({
       ...prev,
       readyShareJob: null,
-      finishedToast: `💾 Video staženo (${ready.filename}) — nahrajte na Disk`,
+      finishedToast: pickLang(
+        lang,
+        `💾 Video staženo do telefonu (${ready.filename}) — nahrajte na Disk`,
+        `💾 Video downloaded to device (${ready.filename}) — upload to Drive`,
+        `💾 Video heruntergeladen (${ready.filename}) — auf Drive hochladen`
+      ),
     }));
     setTimeout(() => {
       setBgExportUi((prev) => ({ ...prev, finishedToast: null }));
@@ -1529,10 +1855,11 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     const ready = bgExportUi.readyShareJob;
     if (!ready) return;
     triggerBlobDownload(ready.blob, ready.filename);
+    void markVideoDownloadedInVault(ready.run.id);
     setBgExportUi((prev) => ({
       ...prev,
       readyShareJob: null,
-      finishedToast: `✓ Video staženo: ${ready.filename}`,
+      finishedToast: `📥 ${pickLang(lang, 'Video staženo do telefonu', 'Video downloaded to device', 'Video heruntergeladen')}: ${ready.filename}`,
     }));
     setTimeout(() => {
       setBgExportUi((prev) => ({ ...prev, finishedToast: null }));
@@ -1577,7 +1904,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   const justSwipedRef = useRef<boolean>(false);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressMetaRef = useRef<{
-    line: 'foot' | 'split1' | 'split2' | 'hand';
+    line: 'foot' | 'hand';
     startX: number;
     startY: number;
     pointerId: number;
@@ -1620,6 +1947,44 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   const isFalseStartRef = useRef<boolean>(false);
   const ifscReactionPendingRef = useRef<boolean>(false);
 
+  // Solo Headphone Coach Refs
+  const soloConfigRef = useRef<SoloGhostConfig | undefined>(soloConfig);
+  soloConfigRef.current = soloConfig;
+  const soloPrepTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+  const soloPrepIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const soloRestIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const soloMetronomeRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const soloAutoNextTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const reactionDrillStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoCamStableSinceRef = useRef<number | null>(null);
+  const lastLaunchNonceRef = useRef<number>(0);
+  const soloPrepRemainingRef = useRef<number>(0);
+  soloPrepRemainingRef.current = soloPrepRemainingSec;
+  const soloRestRemainingRef = useRef<number>(0);
+  soloRestRemainingRef.current = soloRestRemainingSec;
+
+  const soloTargetSec = (() => {
+    const cfg = soloConfig;
+    const isYouthCat = currentCategory === 'youth_u15' || currentCategory === 'youth_u13';
+    if (!cfg) return isYouthCat ? 6.8 : 6.0;
+    if (cfg.ghostTarget === 'sam') {
+      return currentCategory === 'youth_u15' ? 6.18 : currentCategory === 'youth_u13' ? 7.45 : 4.74;
+    }
+    if (cfg.ghostTarget === 'ola') {
+      return currentCategory === 'youth_u15' ? 6.95 : currentCategory === 'youth_u13' ? 7.9 : 6.06;
+    }
+    if (cfg.ghostTarget === 'target55') {
+      return cfg.customTargetTime || 6.5;
+    }
+    const pb =
+      getBestTimeForCategory(getStoredRuns(), profile.id, currentCategory) ||
+      profile.personalBestByCategory?.[currentCategory] ||
+      (currentCategory === 'adults_15m' ? profile.personalBest : 0);
+    return pb > 0 ? pb : isYouthCat ? 6.8 : 6.0;
+  })();
+  const soloTargetSecRef = useRef<number>(soloTargetSec);
+  soloTargetSecRef.current = soloTargetSec;
+
   const recomputeVideoBox = useCallback(() => {
     const vp = viewportRef.current;
     const vid = videoRef.current;
@@ -1648,7 +2013,11 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   useEffect(() => {
     recomputeVideoBox();
     window.addEventListener('resize', recomputeVideoBox);
-    return () => window.removeEventListener('resize', recomputeVideoBox);
+    window.addEventListener('orientationchange', recomputeVideoBox);
+    return () => {
+      window.removeEventListener('resize', recomputeVideoBox);
+      window.removeEventListener('orientationchange', recomputeVideoBox);
+    };
   }, [recomputeVideoBox, cameraActive, isCameraExpanded]);
 
   useEffect(() => {
@@ -1719,9 +2088,16 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   const recordedPoseDataMapRef = useRef<
     Map<
       string,
-      { videoUrl?: string; timing: VideoTimingMeta; calibration: VideoCalibrationLines; poseTimeline: RecordedPoseSample[] }
+      {
+        videoUrl?: string;
+        rawBlob?: Blob;
+        timing: VideoTimingMeta;
+        calibration: VideoCalibrationLines;
+        poseTimeline: RecordedPoseSample[];
+      }
     >
   >(new Map());
+  const handledAutoSaveRunIdsRef = useRef<Set<string>>(new Set());
   const exportQueueRef = useRef<
     {
       id: string;
@@ -1820,20 +2196,19 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     setIsRecording(false);
   }, [discardRecorderSlot]);
 
-  // Live-update camera FPS constraint whenever user changes videoFps in Settings while camera is active
+  // Live-update camera FPS constraint whenever user changes videoFps or maxCameraFov in Settings while camera is active
   useEffect(() => {
     if (!cameraActive || !mediaStreamRef.current) return;
     const track = mediaStreamRef.current.getVideoTracks?.()[0];
     if (track && typeof track.applyConstraints === 'function') {
-      track
-        .applyConstraints({ frameRate: { ideal: videoTargetFps, min: 30 } })
-        .then(() => {
-          const fpsNow = track.getSettings?.().frameRate;
-          if (fpsNow) setActualCameraFps(Math.round(fpsNow));
-        })
-        .catch(() => {});
+      void maximizeTrackFieldOfView(track, videoTargetFps, maxCameraFov).then((badge) => {
+        if (badge) setCameraFovBadge(badge);
+        const fpsNow = track.getSettings?.().frameRate;
+        if (fpsNow) setActualCameraFps(Math.round(fpsNow));
+        setTimeout(recomputeVideoBox, 100);
+      });
     }
-  }, [cameraActive, videoTargetFps]);
+  }, [cameraActive, videoTargetFps, maxCameraFov, recomputeVideoBox]);
 
   // Background Rolling Pre-Roll Buffer: always keeps 3.2s - 6.7s of video BEFORE start line is crossed!
   useEffect(() => {
@@ -1990,13 +2365,28 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
 
             const blob = new Blob(slot.chunks, { type: slot.mimeType || 'video/webm' });
             const videoUrl = URL.createObjectURL(blob);
+            const rawExt = (blob.type || '').includes('mp4') ? 'mp4' : 'webm';
             recordedPoseDataMapRef.current.set(runId, {
               videoUrl,
+              rawBlob: blob,
               timing: resolvedTiming,
               calibration: calSnapshot,
               poseTimeline,
             });
             updateRunVideo(runId, videoUrl);
+            // Save local backup immediately into phone IndexedDB so video is never lost
+            void saveVideoToVault({
+              runId,
+              filename: buildVideoFilename(runSnapshot, rawExt),
+              mimeType: blob.type || 'video/webm',
+              ext: rawExt,
+              blob,
+              sizeBytes: blob.size,
+              climberName: runSnapshot.climberName || 'Lezec',
+              totalTime: runSnapshot.totalTime,
+              createdAt: runSnapshot.date || new Date().toISOString(),
+              downloadedToPhone: false,
+            });
             setRecordedVideoUrl((prevUrl) => (sensorStateRef.current.isRunning ? prevUrl : videoUrl));
             setFinishedRun((prev) => {
               if (!prev || prev.id !== runId) return prev;
@@ -2009,8 +2399,11 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               };
             });
 
-            // Auto-save to background queue if enabled in Settings
-            if (sensorStateRef.current.autoSaveVideoOnFinish) {
+            // Auto-save to background queue if enabled in Settings and not already manually triggered
+            if (
+              sensorStateRef.current.autoSaveVideoOnFinish &&
+              !handledAutoSaveRunIdsRef.current.has(runId)
+            ) {
               const autoRun: SpeedRun = {
                 ...runSnapshot,
                 videoUrl,
@@ -2101,6 +2494,14 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   // Stop Timer
   const stopTimer = useCallback(() => {
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    if (soloMetronomeRef.current) {
+      clearInterval(soloMetronomeRef.current);
+      soloMetronomeRef.current = null;
+    }
+    if (reactionDrillStopTimerRef.current) {
+      clearTimeout(reactionDrillStopTimerRef.current);
+      reactionDrillStopTimerRef.current = null;
+    }
     const stopTs = performance.now();
     const finalMs = startTimeRef.current > 0 ? stopTs - startTimeRef.current : elapsedMs;
     startTimeRef.current = 0;
@@ -2113,25 +2514,42 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     const totalSeconds = parseFloat((finalMs / 1000).toFixed(3));
     let s1 = split1TimeRef.current ?? split1Time;
     const rawS2 = split2TimeRef.current ?? split2Time;
-    let s2: number | null = null;
 
-    if (s1 !== null && rawS2 !== null) {
-      s2 = parseFloat(Math.max(0.1, rawS2 - s1).toFixed(2));
-    } else if (s1 === null && rawS2 !== null) {
-      // Gate 2 crossed cleanly even if Gate 1 was missed — derive Gate 1 & Gate 2 from actual 10m/6.6m mark
-      s1 = parseFloat((rawS2 * 0.48).toFixed(2));
-      s2 = parseFloat(Math.max(0.1, rawS2 - s1).toFixed(2));
-    } else if (s1 !== null && rawS2 === null) {
-      const remaining = Math.max(0.2, totalSeconds - s1);
-      s2 = parseFloat((remaining * 0.52).toFixed(2));
+    let resolvedS1 = 0;
+    let resolvedS2 = 0;
+    let resolvedS3 = 0;
+
+    if (!hasSplit1Gate && !hasSplit2Gate) {
+      // Short / flying segment without internal gates (e.g. 0-5m, 5-10m, 10-15m, custom)
+      resolvedS1 = totalSeconds;
+      resolvedS2 = 0;
+      resolvedS3 = 0;
+    } else if (hasSplit1Gate && !hasSplit2Gate) {
+      // 10m wall OR 0-10m segment: ONLY ONE intermediate split at 5m (resolvedS1 = 0-5m, resolvedS2 = 0, resolvedS3 = 5-10m)
+      resolvedS1 = s1 ?? parseFloat((totalSeconds * 0.48).toFixed(2));
+      resolvedS2 = 0;
+      resolvedS3 = parseFloat(Math.max(0.1, totalSeconds - resolvedS1).toFixed(2));
+    } else {
+      // Full 15m wall: 2 intermediate splits (5m & 10m)
+      let s2: number | null = null;
+      if (s1 !== null && rawS2 !== null) {
+        s2 = parseFloat(Math.max(0.1, rawS2 - s1).toFixed(2));
+      } else if (s1 === null && rawS2 !== null) {
+        s1 = parseFloat((rawS2 * 0.48).toFixed(2));
+        s2 = parseFloat(Math.max(0.1, rawS2 - s1).toFixed(2));
+      } else if (s1 !== null && rawS2 === null) {
+        const remaining = Math.max(0.2, totalSeconds - s1);
+        s2 = parseFloat((remaining * 0.52).toFixed(2));
+      }
+      resolvedS1 = s1 ?? parseFloat((totalSeconds * 0.31).toFixed(2));
+      resolvedS2 = s2 ?? parseFloat((totalSeconds * 0.35).toFixed(2));
+      resolvedS3 = parseFloat(Math.max(0.1, totalSeconds - resolvedS1 - resolvedS2).toFixed(2));
     }
 
-    const resolvedS1 = s1 ?? parseFloat((totalSeconds * 0.31).toFixed(2));
-    const resolvedS2 = s2 ?? parseFloat((totalSeconds * 0.35).toFixed(2));
-    const resolvedS3 = parseFloat(Math.max(0.1, totalSeconds - resolvedS1 - resolvedS2).toFixed(2));
-
-    const resolvedReaction = parseFloat((reactionTimeRef.current ?? reactionTime).toFixed(3));
-    const resolvedFalseStart = Boolean(isFalseStartRef.current || isFalseStart);
+    const resolvedReaction = isFlyingHandStart
+      ? 0
+      : parseFloat((reactionTimeRef.current ?? reactionTime).toFixed(3));
+    const resolvedFalseStart = isFlyingHandStart ? false : Boolean(isFalseStartRef.current || isFalseStart);
 
     const finalRun: SpeedRun = {
       id: 'run-' + Date.now(),
@@ -2146,8 +2564,10 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       isFalseStart: resolvedFalseStart,
       betaUsed: selectedBeta,
       routeCategory: currentCategory,
+      segmentId: isSegmentTraining ? activeSegment.segmentId : 'full',
+      segmentLabel: isSegmentTraining ? activeSegment.label : undefined,
       gym: gymName,
-      climberName: profile.name || (lang === 'cs' ? 'Můj profil' : 'My profile'),
+      climberName: profile.name || pickLang(lang, 'Můj profil', 'My profile', 'Mein Profil'),
       nationalityCode: profile.nationalityCode,
       flagEmoji: profile.flagEmoji,
       gender: profile.gender,
@@ -2164,12 +2584,12 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     // Record configured post-roll margin after crossing red top finish line before finalizing clip
     schedulePostRollStop(persistedRun, stopTs, {
       startY: startZoneY,
-      split1Y: split1ZoneY,
-      split2Y: split2ZoneY,
+      split1Y: hasSplit1Gate ? split1ZoneY : undefined,
+      split2Y: hasSplit2Gate ? split2ZoneY : undefined,
       finishY: finishZoneY,
     });
 
-    if (persistedRun.isPersonalBest && !resolvedFalseStart) {
+    if (persistedRun.isPersonalBest && !resolvedFalseStart && !isSegmentTraining) {
       try {
         confetti({
           particleCount: 80,
@@ -2181,6 +2601,140 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
         // ignore
       }
     }
+
+    // Solo Headphone Coach: announce result to earphones + auto-save video & arm rest timer
+    const sCfg = soloConfigRef.current;
+    if (sCfg?.enabled) {
+      const targetSec = soloTargetSecRef.current;
+      const rtMs = Math.round(resolvedReaction * 1000);
+      if (sCfg.feedbackLevel !== 'silent') {
+        setTimeout(() => {
+          if (sCfg.mode === 'reaction_drill') {
+            speakCoachCue(
+              resolvedFalseStart
+                ? pickLang(lang, `Ulitý start! ${rtMs} milisekund.`, `False start! ${rtMs} milliseconds.`, `Fehlstart! ${rtMs} Millisekunden.`)
+                : pickLang(lang, `Reakce ${rtMs} milisekund.`, `Reaction ${rtMs} milliseconds.`, `Reaktion ${rtMs} Millisekunden.`),
+              lang
+            );
+          } else if (isSegmentTraining) {
+            speakCoachCue(
+              pickLang(
+                lang,
+                `Úsek ${activeSegment.label}: ${totalSeconds.toFixed(2)} sekundy.`,
+                `Segment ${activeSegment.label}: ${totalSeconds.toFixed(2)} seconds.`,
+                `Abschnitt ${activeSegment.label}: ${totalSeconds.toFixed(2)} Sekunden.`
+              ),
+              lang
+            );
+          } else if (resolvedFalseStart) {
+            speakCoachCue(
+              pickLang(
+                lang,
+                `Ulitý start! Reakce ${rtMs} milisekund.`,
+                `False start! Reaction ${rtMs} milliseconds.`,
+                `Fehlstart! Reaktion ${rtMs} Millisekunden.`
+              ),
+              lang
+            );
+          } else if (sCfg.feedbackLevel === 'minimal') {
+            speakCoachCue(
+              pickLang(lang, `${totalSeconds.toFixed(2)} sekundy!`, `${totalSeconds.toFixed(2)} seconds!`, `${totalSeconds.toFixed(2)} Sekunden!`),
+              lang
+            );
+          } else {
+            const diff = totalSeconds - targetSec;
+            const diffWords =
+              Math.abs(diff) < 0.03
+                ? pickLang(lang, 'přesně na cíl', 'right on target', 'genau im Ziel')
+                : diff < 0
+                ? pickLang(
+                    lang,
+                    `o ${Math.abs(diff).toFixed(2)} rychleji než cíl`,
+                    `${Math.abs(diff).toFixed(2)} faster than target`,
+                    `${Math.abs(diff).toFixed(2)} schneller als Ziel`
+                  )
+                : pickLang(
+                    lang,
+                    `o ${diff.toFixed(2)} pomaleji než cíl`,
+                    `${diff.toFixed(2)} slower than target`,
+                    `${diff.toFixed(2)} langsamer als Ziel`
+                  );
+            const targetS1 = targetSec * (hasSplit2Gate ? 0.31 : 0.48);
+            const targetS3 = targetSec * (hasSplit2Gate ? 0.34 : 0.52);
+            const splitTip =
+              resolvedS1 - targetS1 > 0.12
+                ? pickLang(lang, 'Start byl pomalejší.', 'Start was a bit slow.', 'Start war etwas langsam.')
+                : resolvedS3 - targetS3 > 0.12
+                ? pickLang(lang, 'Vrchní finiš trochu zpomalil.', 'Top finish slowed slightly.', 'Oberes Finish ließ etwas nach.')
+                : pickLang(lang, 'Výborné tempo v celé stěně.', 'Great pace all the way up.', 'Starkes Tempo über die ganze Wand.');
+            speakCoachCue(
+              pickLang(
+                lang,
+                `${totalSeconds.toFixed(2)} sekundy, ${diffWords}. Reakce ${rtMs} milisekund. ${splitTip}`,
+                `${totalSeconds.toFixed(2)} seconds, ${diffWords}. Reaction ${rtMs} milliseconds. ${splitTip}`,
+                `${totalSeconds.toFixed(2)} Sekunden, ${diffWords}. Reaktion ${rtMs} Millisekunden. ${splitTip}`
+              ),
+              lang
+            );
+          }
+        }, 620);
+      }
+
+      if (sCfg.autoNextLoop) {
+        if (soloAutoNextTimerRef.current) clearTimeout(soloAutoNextTimerRef.current);
+        const unlockDelayMs = sCfg.autoRecordVideo ? Math.max(2000, videoTrimMarginSec * 1000 + 800) : 2000;
+        soloAutoNextTimerRef.current = setTimeout(() => {
+          if (sensorStateRef.current.isRunning) return;
+          setFinishedRun(null);
+          setElapsedMs(0);
+          setSplit1Time(null);
+          setSplit2Time(null);
+          split1TimeRef.current = null;
+          split2TimeRef.current = null;
+          setRecordedVideoUrl(null);
+          setLastLineTrigger(null);
+
+          const restSec = sCfg.restTimerSec;
+          if (restSec > 0) {
+            if (soloRestIntervalRef.current) clearInterval(soloRestIntervalRef.current);
+            let left = restSec;
+            setSoloRestRemainingSec(left);
+            if (sCfg.feedbackLevel !== 'silent') {
+              speakCoachCue(
+                restSec >= 60
+                  ? pickLang(
+                      lang,
+                      `Pauza ${Math.round(restSec / 60)} ${restSec === 60 ? 'minuta' : 'minuty'}. Video uloženo.`,
+                      `Rest ${Math.round(restSec / 60)} ${restSec === 60 ? 'minute' : 'minutes'}. Video saved.`,
+                      `Pause ${Math.round(restSec / 60)} ${restSec === 60 ? 'Minute' : 'Minuten'}. Video gespeichert.`
+                    )
+                  : pickLang(lang, `Pauza ${restSec} sekund.`, `Rest ${restSec} seconds.`, `Pause ${restSec} Sekunden.`),
+                lang
+              );
+            }
+            soloRestIntervalRef.current = setInterval(() => {
+              left -= 1;
+              setSoloRestRemainingSec(left);
+              if (sCfg.feedbackLevel !== 'silent') {
+                if (left === 60) speakCoachCue(pickLang(lang, 'Zbývá minuta pauzy.', 'One minute rest left.', 'Noch eine Minute Pause.'), lang);
+                else if (left === 30) speakCoachCue(pickLang(lang, 'Zbývá třicet sekund.', 'Thirty seconds remaining.', 'Noch dreißig Sekunden.'), lang);
+                else if (left === 10) speakCoachCue(pickLang(lang, 'Deset sekund, připravit na start!', 'Ten seconds, get ready!', 'Zehn Sekunden, fertig machen!'), lang);
+              }
+              if (left <= 0) {
+                if (soloRestIntervalRef.current) {
+                  clearInterval(soloRestIntervalRef.current);
+                  soloRestIntervalRef.current = null;
+                }
+                setSoloRestRemainingSec(0);
+                if (sCfg.feedbackLevel !== 'silent') {
+                  speakCoachCue(pickLang(lang, 'Pauza skončila, můžeš startovat!', 'Rest finished, ready to start!', 'Pause beendet, du kannst starten!'), lang);
+                }
+              }
+            }, 1000);
+          }
+        }, unlockDelayMs);
+      }
+    }
   }, [
     elapsedMs,
     split1Time,
@@ -2189,9 +2743,16 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     isFalseStart,
     selectedBeta,
     currentCategory,
+    activeSegment.segmentId,
+    activeSegment.label,
+    isSegmentTraining,
+    isFlyingHandStart,
+    hasSplit1Gate,
+    hasSplit2Gate,
     gymName,
     profile,
     lang,
+    videoTrimMarginSec,
     onRunFinished,
     schedulePostRollStop,
     startZoneY,
@@ -2210,7 +2771,14 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
 
       if (isDQ) {
         setIsFalseStart(true);
-        setFalseStartReason(`Ulilý start (${measuredReaction.toFixed(3)}s < 0.100s)`);
+        setFalseStartReason(
+          pickLang(
+            lang,
+            `Ulitý start (${measuredReaction.toFixed(3)}s < 0.100s)`,
+            `False start (${measuredReaction.toFixed(3)}s < 0.100s)`,
+            `Fehlstart (${measuredReaction.toFixed(3)}s < 0.100s)`
+          )
+        );
         playFalseStartAlarm();
       } else {
         setIsFalseStart(false);
@@ -2240,6 +2808,32 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       // Lock active pre-roll video recording onto this run
       startMediaRecording(startTs);
 
+      // Start Solo step metronome if enabled in Ghost Solo Coach
+      if (soloMetronomeRef.current) {
+        clearInterval(soloMetronomeRef.current);
+        soloMetronomeRef.current = null;
+      }
+      const sCfg = soloConfigRef.current;
+      if (sCfg?.enabled && sCfg.enableMetronome) {
+        const intervalMs = (60 / (sCfg.cadenceBpm || 210)) * 1000;
+        soloMetronomeRef.current = setInterval(() => {
+          playSplitChime();
+        }, intervalMs);
+      }
+
+      // Safety fallback in Reaction Drill mode if climber never crosses line after start beep
+      if (reactionDrillStopTimerRef.current) {
+        clearTimeout(reactionDrillStopTimerRef.current);
+        reactionDrillStopTimerRef.current = null;
+      }
+      if (sCfg?.enabled && sCfg.mode === 'reaction_drill') {
+        reactionDrillStopTimerRef.current = setTimeout(() => {
+          if (sensorStateRef.current.isRunning) {
+            sensorStateRef.current.stopTimer();
+          }
+        }, 2900);
+      }
+
       startTimeRef.current = startTs;
       rafRef.current = requestAnimationFrame(updateTimer);
     },
@@ -2259,12 +2853,26 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     reactionTimeRef.current = 0;
     setReactionTime(0);
     setIsFalseStart(true);
-    setFalseStartReason('Ulilý start! Noha opustila start před pípnutím.');
+    setFalseStartReason(
+      pickLang(
+        lang,
+        'Ulitý start! Noha opustila start před pípnutím.',
+        'False start! Foot left start pad before beep.',
+        'Fehlstart! Fuß hat die Startplatte vor dem Signal verlassen.'
+      )
+    );
     setCountdownState('idle');
     playFalseStartAlarm();
-    setCalibrationSavedToast('🚨 ULILÝ START! Noha opustila blok před pípnutím');
+    setCalibrationSavedToast(
+      pickLang(
+        lang,
+        '🚨 ULITÝ START! Noha opustila blok před pípnutím',
+        '🚨 FALSE START! Foot left start pad before beep',
+        '🚨 FEHLSTART! Fuß verließ Block vor dem Signal'
+      )
+    );
     setTimeout(() => setCalibrationSavedToast(null), 3500);
-  }, [clearCountdownTimeouts]);
+  }, [clearCountdownTimeouts, lang]);
 
   // Official IFSC Countdown Sequence: "At your marks" -> "Ready" -> 3 Beeps -> Random hold -> High start beep
   // If starter voice commands are turned off in Settings, skips directly to electronic IFSC beeps.
@@ -2332,8 +2940,383 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     countdownTimeoutsRef.current.push(tReady);
   }, [isRunning, startTimerNow, clearCountdownTimeouts]);
 
+  const clearSoloPrepTimers = useCallback(() => {
+    soloPrepTimersRef.current.forEach((t) => clearTimeout(t));
+    soloPrepTimersRef.current = [];
+    if (soloPrepIntervalRef.current) {
+      clearInterval(soloPrepIntervalRef.current);
+      soloPrepIntervalRef.current = null;
+    }
+    setSoloPrepRemainingSec(0);
+  }, []);
+
+  const skipSoloRest = useCallback(() => {
+    if (soloRestIntervalRef.current) {
+      clearInterval(soloRestIntervalRef.current);
+      soloRestIntervalRef.current = null;
+    }
+    setSoloRestRemainingSec(0);
+    if (soloConfigRef.current?.enabled && soloConfigRef.current.feedbackLevel !== 'silent') {
+      speakCoachCue(
+        pickLang(lang, 'Pauza přeskočena, připraven ke startu.', 'Rest skipped, ready to start.', 'Pause übersprungen, bereit zum Start.'),
+        lang
+      );
+    }
+  }, [lang]);
+
+  const triggerSoloStartSequence = useCallback(
+    (skipWalkDelay: boolean = false) => {
+      if (isRunning) return;
+
+      // Cancel if currently counting down or armed (pressing headphone button again cancels safely)
+      if (
+        soloPrepRemainingRef.current > 0 ||
+        countdownState === 'armed' ||
+        countdownState === 'marks' ||
+        countdownState === 'ready' ||
+        countdownState === 'beeps'
+      ) {
+        clearSoloPrepTimers();
+        clearCountdownTimeouts();
+        ifscReactionPendingRef.current = false;
+        footArmedBelowLineRef.current = false;
+        setCountdownState('idle');
+        if (!soloConfigRef.current?.enabled || soloConfigRef.current.feedbackLevel !== 'silent') {
+          speakCoachCue(pickLang(lang, 'Start zrušen.', 'Start cancelled.', 'Start abgebrochen.'), lang);
+        }
+        return;
+      }
+
+      if (soloAutoNextTimerRef.current) {
+        clearTimeout(soloAutoNextTimerRef.current);
+        soloAutoNextTimerRef.current = null;
+      }
+      if (soloRestIntervalRef.current) {
+        clearInterval(soloRestIntervalRef.current);
+        soloRestIntervalRef.current = null;
+      }
+      setSoloRestRemainingSec(0);
+      setFinishedRun(null);
+
+      const launchNow = () => {
+        if (isFlyingHandStart) {
+          if (!cameraActive) {
+            void startCameraStream(facingMode);
+          }
+          split1LineTriggeredRef.current = false;
+          split2LineTriggeredRef.current = false;
+          ifscReactionPendingRef.current = false;
+          isFalseStartRef.current = false;
+          setIsFalseStart(false);
+          setFalseStartReason(null);
+          setElapsedMs(0);
+          setCountdownState('armed');
+          playIFSCStartTone(getStoredAudioSettings().toneStyle);
+          if (!soloConfigRef.current?.enabled || soloConfigRef.current.feedbackLevel !== 'silent') {
+            speakCoachCue(
+              pickLang(
+                lang,
+                'Spodní linie aktivní, vyraz rukou!',
+                'Bottom line armed, trigger with hand!',
+                'Untere Linie scharf, mit der Hand starten!'
+              ),
+              lang
+            );
+          }
+          return;
+        }
+        if (trackedPoseRef.current.active && trackedPoseRef.current.foot.y >= startZoneY - 2.0) {
+          footArmedBelowLineRef.current = true;
+        }
+        triggerIFSCCountdown();
+      };
+
+      const sCfg = soloConfigRef.current;
+      const delaySec = skipWalkDelay ? 0 : (sCfg?.enabled ? sCfg.prepWalkDelaySec : 4);
+      if (delaySec <= 0) {
+        launchNow();
+        return;
+      }
+
+      clearSoloPrepTimers();
+      setSoloPrepRemainingSec(delaySec);
+      if (!sCfg?.enabled || sCfg.feedbackLevel !== 'silent') {
+        speakCoachCue(
+          isFlyingHandStart
+            ? pickLang(
+                lang,
+                `K úseku, máš ${delaySec} sekundy.`,
+                `To the segment, ${delaySec} seconds.`,
+                `Zum Abschnitt, ${delaySec} Sekunden.`
+              )
+            : pickLang(
+                lang,
+                `Na bloky, máš ${delaySec} sekundy.`,
+                `To the pads, ${delaySec} seconds.`,
+                `An die Startblöcke, ${delaySec} Sekunden.`
+              ),
+          lang
+        );
+      } else {
+        playIFSCPrepTone();
+      }
+
+      let left: number = delaySec;
+      soloPrepIntervalRef.current = setInterval(() => {
+        left -= 1;
+        setSoloPrepRemainingSec(Math.max(0, left));
+        if (left > 0 && left <= 3) {
+          playIFSCPrepTone();
+        }
+        if (left <= 0 && soloPrepIntervalRef.current) {
+          clearInterval(soloPrepIntervalRef.current);
+          soloPrepIntervalRef.current = null;
+        }
+      }, 1000);
+
+      const tLaunch = setTimeout(() => {
+        clearSoloPrepTimers();
+        launchNow();
+      }, delaySec * 1000);
+      soloPrepTimersRef.current.push(tLaunch);
+    },
+    [
+      isRunning,
+      countdownState,
+      clearSoloPrepTimers,
+      clearCountdownTimeouts,
+      triggerIFSCCountdown,
+      startZoneY,
+      isFlyingHandStart,
+      cameraActive,
+      facingMode,
+      lang,
+    ]
+  );
+
+  const triggerSoloStartRef = useRef(triggerSoloStartSequence);
+  triggerSoloStartRef.current = triggerSoloStartSequence;
+
+  const lastSegmentNonceRef = useRef<number>(0);
+
+  // Handle direct launch from the redesigned Ghost tab ("Spustit sólo trénink s kamerou")
+  useEffect(() => {
+    if (!soloLaunchNonce || soloLaunchNonce === lastLaunchNonceRef.current) return;
+    lastLaunchNonceRef.current = soloLaunchNonce;
+    if (!soloConfig?.enabled) return;
+
+    setStartMode('camera_motion');
+    setFinishedRun(null);
+    if (!cameraActive) {
+      void startCameraStream(facingMode);
+    }
+    if (soloConfig.feedbackLevel !== 'silent') {
+      speakCoachCue(
+        soloConfig.mode === 'reaction_drill'
+          ? pickLang(
+              lang,
+              'Sólo dril reakce připraven. Stiskni sluchátko nebo řekni Start.',
+              'Solo reaction drill ready. Press headphone or say Start.',
+              'Solo-Reaktionsdrill bereit. Kopfhörer drücken oder Start sagen.'
+            )
+          : pickLang(
+              lang,
+              'Sólo kouč připraven. Natáčím každé video pro rozbor.',
+              'Solo coach ready. Recording each run for review.',
+              'Solo-Coach bereit. Jeder Lauf wird zur Analyse aufgenommen.'
+            ),
+        lang
+      );
+    }
+  }, [soloLaunchNonce, soloConfig, cameraActive, facingMode, lang]);
+
+  // Handle direct launch from Training -> Trénink úseků ("Měřit vybraný úsek kamerou")
+  useEffect(() => {
+    if (!segmentLaunchNonce || segmentLaunchNonce === lastSegmentNonceRef.current) return;
+    lastSegmentNonceRef.current = segmentLaunchNonce;
+    setStartMode('camera_motion');
+    setFinishedRun(null);
+    if (!cameraActive) {
+      void startCameraStream(facingMode);
+    }
+    setCalibrationSavedToast(
+      pickLang(
+        lang,
+        `🎯 Aktivní režim: ${activeSegment.label}${isFlyingHandStart ? ' · Start rukou' : ''}`,
+        `🎯 Active mode: ${activeSegment.label}${isFlyingHandStart ? ' · Hand start' : ''}`,
+        `🎯 Aktiver Modus: ${activeSegment.label}${isFlyingHandStart ? ' · Handstart' : ''}`
+      )
+    );
+    if (activeSegment.headphoneStart) {
+      speakCoachCue(
+        pickLang(
+          lang,
+          `Úsek ${activeSegment.label} připraven. Stiskni sluchátko pro start.`,
+          `Segment ${activeSegment.label} ready. Press headphone to start.`,
+          `Abschnitt ${activeSegment.label} bereit. Kopfhörer für Start drücken.`
+        ),
+        lang
+      );
+    }
+    setTimeout(() => setCalibrationSavedToast(null), 2600);
+  }, [segmentLaunchNonce, activeSegment.label, activeSegment.headphoneStart, isFlyingHandStart, cameraActive, facingMode, lang]);
+
+  // Headphone Button Remote (MediaSession API + silent audio loop) while Solo mode OR Segment Headphone Start is active
+  useEffect(() => {
+    const soloHeadphone = Boolean(soloConfig?.enabled && soloConfig.headphoneButtonTrigger);
+    const segmentHeadphone = Boolean(isSegmentTraining && activeSegment.headphoneStart);
+    if (!soloHeadphone && !segmentHeadphone) {
+      stopHeadphoneRemoteControl();
+      return;
+    }
+    startHeadphoneRemoteControl({
+      title: soloHeadphone
+        ? soloConfig?.mode === 'reaction_drill'
+          ? pickLang(lang, 'Fifteen · Dril reakce', 'Fifteen · Reaction Drill', 'Fifteen · Reaktionsdrill')
+          : pickLang(lang, 'Fifteen · Sólo kouč', 'Fifteen · Solo Coach', 'Fifteen · Solo-Coach')
+        : pickLang(
+            lang,
+            `Fifteen · Úsek ${activeSegment.label}`,
+            `Fifteen · Segment ${activeSegment.label}`,
+            `Fifteen · Abschnitt ${activeSegment.label}`
+          ),
+      artist: pickLang(lang, 'Klepněte na sluchátko pro START', 'Click headphone button to START', 'Kopfhörer-Taste für START drücken'),
+      onPrimary: () => {
+        triggerSoloStartRef.current(false);
+      },
+      onSecondary: () => {
+        if (soloRestRemainingRef.current > 0) {
+          skipSoloRest();
+        } else if (finishedRunRef.current) {
+          enqueueRunSaveAndReadyNext('download', finishedRunRef.current);
+        }
+      },
+    });
+    return () => {
+      stopHeadphoneRemoteControl();
+    };
+  }, [
+    soloConfig?.enabled,
+    soloConfig?.headphoneButtonTrigger,
+    soloConfig?.mode,
+    isSegmentTraining,
+    activeSegment.headphoneStart,
+    activeSegment.label,
+    lang,
+    skipSoloRest,
+    enqueueRunSaveAndReadyNext,
+  ]);
+
+  // Hands-free Voice Trigger ("Start" / "Jedem") via Bluetooth headphone mic
+  useEffect(() => {
+    const enabledVoice = Boolean(soloConfig?.enabled && soloConfig.voiceCommandTrigger && cameraActive);
+    if (!enabledVoice || isRunning || countdownState !== 'idle' || soloPrepRemainingSec > 0) {
+      if (!enabledVoice) setSoloVoiceStatus('off');
+      return;
+    }
+
+    type SpeechRecInstance = {
+      continuous: boolean;
+      interimResults: boolean;
+      lang: string;
+      onresult: ((ev: { results: ArrayLike<{ 0?: { transcript?: string } }> }) => void) | null;
+      onerror: ((ev: { error?: string }) => void) | null;
+      onend: (() => void) | null;
+      start: () => void;
+      stop: () => void;
+    };
+    const SpeechRecCtor =
+      (window as unknown as { SpeechRecognition?: new () => SpeechRecInstance; webkitSpeechRecognition?: new () => SpeechRecInstance })
+        .SpeechRecognition ||
+      (window as unknown as { webkitSpeechRecognition?: new () => SpeechRecInstance }).webkitSpeechRecognition;
+
+    if (!SpeechRecCtor) {
+      setSoloVoiceStatus('unsupported');
+      return;
+    }
+
+    let stopped = false;
+    let rec: SpeechRecInstance | null = null;
+
+    const bootSpeech = () => {
+      if (stopped) return;
+      try {
+        rec = new SpeechRecCtor();
+        rec.continuous = true;
+        rec.interimResults = true;
+        rec.lang = lang === 'cs' ? 'cs-CZ' : lang === 'de' ? 'de-DE' : 'en-US';
+        rec.onresult = (event) => {
+          if (stopped || isTtsSpeaking()) return;
+          for (let i = 0; i < event.results.length; i++) {
+            const text = event.results[i]?.[0]?.transcript || '';
+            if (/\b(start|jedem|hop|go|ready|dalsi|další)\b/i.test(text)) {
+              stopped = true;
+              try {
+                rec?.stop();
+              } catch {
+                // ignore
+              }
+              triggerSoloStartRef.current(true);
+              return;
+            }
+          }
+        };
+        rec.onerror = (ev) => {
+          if (ev.error === 'not-allowed' || ev.error === 'service-not-allowed') {
+            stopped = true;
+            setSoloVoiceStatus('unsupported');
+          }
+        };
+        rec.onend = () => {
+          if (!stopped) {
+            setTimeout(bootSpeech, 350);
+          }
+        };
+        rec.start();
+        setSoloVoiceStatus('listening');
+      } catch {
+        setSoloVoiceStatus('unsupported');
+      }
+    };
+
+    bootSpeech();
+    return () => {
+      stopped = true;
+      try {
+        rec?.stop();
+      } catch {
+        // ignore
+      }
+    };
+  }, [soloConfig?.enabled, soloConfig?.voiceCommandTrigger, cameraActive, isRunning, countdownState, soloPrepRemainingSec, lang]);
+
+  // Global unmount cleanup for Solo timers
+  useEffect(() => {
+    return () => {
+      clearSoloPrepTimers();
+      if (soloRestIntervalRef.current) clearInterval(soloRestIntervalRef.current);
+      if (soloMetronomeRef.current) clearInterval(soloMetronomeRef.current);
+      if (soloAutoNextTimerRef.current) clearTimeout(soloAutoNextTimerRef.current);
+      if (reactionDrillStopTimerRef.current) clearTimeout(reactionDrillStopTimerRef.current);
+      stopHeadphoneRemoteControl();
+    };
+  }, [clearSoloPrepTimers]);
+
   const resetTimer = () => {
+    clearSoloPrepTimers();
     clearCountdownTimeouts();
+    if (soloMetronomeRef.current) {
+      clearInterval(soloMetronomeRef.current);
+      soloMetronomeRef.current = null;
+    }
+    if (soloAutoNextTimerRef.current) {
+      clearTimeout(soloAutoNextTimerRef.current);
+      soloAutoNextTimerRef.current = null;
+    }
+    if (reactionDrillStopTimerRef.current) {
+      clearTimeout(reactionDrillStopTimerRef.current);
+      reactionDrillStopTimerRef.current = null;
+    }
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
     startTimeRef.current = 0;
     ifscReactionPendingRef.current = false;
@@ -2367,6 +3350,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
         // ignore
       }
       recordedPoseDataMapRef.current.delete(finishedRun.id);
+      void deleteVideoFromVault(finishedRun.id);
     }
     removeRunVideo(finishedRun.id);
     setRecordedVideoUrl(null);
@@ -2385,6 +3369,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       } catch {
         // ignore
       }
+      void deleteVideoFromVault(finishedRun.id);
     }
     deleteRun(finishedRun.id);
     if (onDeleteRun) {
@@ -2406,6 +3391,18 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       split2TimeRef.current = currentSec;
       setSplit2Time(currentSec);
     }
+    const sCfg = soloConfigRef.current;
+    if (sCfg?.enabled && sCfg.liveSplitCues) {
+      const targetAtGate = gate === 1 ? soloTargetSecRef.current * 0.31 : soloTargetSecRef.current * 0.66;
+      const ahead = currentSec <= targetAtGate;
+      playPaceDeltaTone(ahead);
+      if (sCfg.feedbackLevel === 'coach') {
+        speakCoachCue(
+          ahead ? pickLang(lang, 'Náskok!', 'Ahead!', 'Vorsprung!') : pickLang(lang, 'Ztráta, zaber!', 'Behind, push!', 'Rückstand, zieh an!'),
+          lang
+        );
+      }
+    }
   };
 
   // Stream attachment synchronization hook
@@ -2418,7 +3415,122 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     }
   }, [cameraActive]);
 
-  // Safe camera toggle with facingMode and high-definition resolution for 15m wall clarity
+  // Apply widest possible field of view (min zoom / ultra-wide + uncropped full-sensor resolution + no resize crop)
+  const maximizeTrackFieldOfView = async (
+    track: MediaStreamTrack,
+    targetFps: number,
+    enableMaxFov: boolean,
+    lensLabelHint?: string
+  ): Promise<string | null> => {
+    if (typeof track.applyConstraints !== 'function') return null;
+    type ExtendedCapabilities = MediaTrackCapabilities & {
+      zoom?: { min?: number; max?: number; step?: number };
+      resizeMode?: string[];
+    };
+    type ExtendedSettings = MediaTrackSettings & {
+      zoom?: number;
+      resizeMode?: string;
+    };
+
+    const caps = (track.getCapabilities?.() || {}) as ExtendedCapabilities;
+    const cur = (track.getSettings?.() || {}) as ExtendedSettings;
+
+    // 1. Update FPS & ensure uncropped full-sensor resolution (never 16:9 crop on 4:3 phone sensor)
+    if (enableMaxFov) {
+      const hasCapsDim = Boolean(caps.width?.max && caps.height?.max);
+      let targetW: number | undefined;
+      let targetH: number | undefined;
+
+      if (hasCapsDim && caps.width?.max && caps.height?.max) {
+        const capW = caps.width.max;
+        const capH = caps.height.max;
+        const streamIsPortrait = (cur.height || 0) > (cur.width || 0);
+        const rawNatW = streamIsPortrait && capW > capH ? capH : capW;
+        const rawNatH = streamIsPortrait && capW > capH ? capW : capH;
+        const maxEdge = Math.max(rawNatW, rawNatH);
+        const capScale = maxEdge > 1920 ? 1920 / maxEdge : 1;
+        targetW = Math.round(rawNatW * capScale);
+        targetH = Math.round(rawNatH * capScale);
+      }
+
+      const supportsNoResize = Array.isArray(caps.resizeMode) && caps.resizeMode.includes('none');
+      const curW = cur.width || 0;
+      const curH = cur.height || 0;
+      const curRatio = curW > 0 && curH > 0 ? curW / curH : 0;
+      const natRatio = targetW && targetH ? targetW / targetH : 0;
+      const needsAreaOrRatioExpand =
+        Boolean(targetW && targetH) &&
+        (curAreaRatioDiff(curW, curH, targetW!, targetH!) || (natRatio > 0 && Math.abs(curRatio - natRatio) / natRatio > 0.05));
+
+      const baseConstraints: MediaTrackConstraints & { resizeMode?: string } = {
+        frameRate: { ideal: targetFps, min: Math.min(30, targetFps) },
+        ...(supportsNoResize ? { resizeMode: 'none' } : {}),
+        ...(needsAreaOrRatioExpand && targetW && targetH
+          ? {
+              width: { ideal: targetW, min: Math.min(480, targetW) },
+              height: { ideal: targetH, min: Math.min(480, targetH) },
+            }
+          : {}),
+      };
+
+      try {
+        await track.applyConstraints(baseConstraints as MediaTrackConstraints);
+      } catch {
+        try {
+          await track.applyConstraints({ frameRate: { ideal: targetFps, min: 30 } });
+        } catch {
+          // ignore
+        }
+      }
+
+      // 2. Zoom all the way OUT to minimum zoom factor (activates 0.5x/0.6x ultra-wide on supported devices)
+      if (caps.zoom && typeof caps.zoom.min === 'number' && Number.isFinite(caps.zoom.min)) {
+        const minZoom = caps.zoom.min;
+        try {
+          await track.applyConstraints({
+            advanced: [{ zoom: minZoom } as MediaTrackConstraintSet],
+          });
+        } catch {
+          try {
+            await track.applyConstraints({ zoom: minZoom } as unknown as MediaTrackConstraints);
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } else {
+      try {
+        await track.applyConstraints({ frameRate: { ideal: targetFps, min: 30 } });
+      } catch {
+        // ignore
+      }
+    }
+
+    const updated = (track.getSettings?.() || {}) as ExtendedSettings;
+    const zoomVal = typeof updated.zoom === 'number' ? updated.zoom : caps.zoom?.min;
+    const isUltraLabel = Boolean(
+      lensLabelHint && /ultra[\s_-]?wide|0\.[56]x?|super[\s_-]?wide|wide[\s_-]?angle|fisheye/i.test(lensLabelHint)
+    );
+    if (typeof zoomVal === 'number' && zoomVal < 0.95) {
+      return `${Number(zoomVal.toFixed(1))}× ${pickLang(lang, 'Max úhel', 'Max FOV', 'Max Winkel')}`;
+    }
+    if (isUltraLabel) {
+      return pickLang(lang, 'Ultra-široký úhel', 'Ultra-wide angle', 'Ultra-Weitwinkel');
+    }
+    if (updated.width && updated.height) {
+      const r = updated.width / updated.height;
+      const ratioLabel = Math.abs(r - 4 / 3) < 0.08 || Math.abs(r - 3 / 4) < 0.08 ? pickLang(lang, '4:3 Plný', '4:3 Full', '4:3 Voll') : `${updated.width}×${updated.height}`;
+      return enableMaxFov ? `Max ${ratioLabel}` : `${updated.width}×${updated.height}`;
+    }
+    return enableMaxFov ? pickLang(lang, 'Max záběr', 'Max view', 'Max Sichtfeld') : null;
+  };
+
+  function curAreaRatioDiff(curW: number, curH: number, targetW: number, targetH: number): boolean {
+    if (!curW || !curH || !targetW || !targetH) return true;
+    return curW * curH < targetW * targetH * 0.85;
+  }
+
+  // Safe camera toggle with widest lens discovery, minimum zoom-out, and uncropped full sensor area
   const startCameraStream = async (targetFacing: 'environment' | 'user') => {
     setCameraError(null);
     if (mediaStreamRef.current) {
@@ -2426,23 +3538,121 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       mediaStreamRef.current = null;
     }
 
-    try {
-      let stream: MediaStream;
+    const CACHE_KEY = 'fifteen_widest_cam_id_v1';
+    const readCachedWidestId = (): string | null => {
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: targetFacing },
-            width: { ideal: 1280, min: 640 },
-            height: { ideal: 720, min: 480 },
-            frameRate: { ideal: videoTargetFps, min: 30 },
-          },
-          audio: false,
-        });
+        const raw = localStorage.getItem(CACHE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw) as Record<string, string>;
+        return parsed?.[targetFacing] || null;
       } catch {
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: targetFacing },
-          audio: false,
-        });
+        return null;
+      }
+    };
+    const writeCachedWidestId = (deviceId: string | undefined) => {
+      if (!deviceId) return;
+      try {
+        const raw = localStorage.getItem(CACHE_KEY);
+        const parsed = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+        parsed[targetFacing] = deviceId;
+        localStorage.setItem(CACHE_KEY, JSON.stringify(parsed));
+      } catch {
+        // ignore
+      }
+    };
+
+    const isPortraitViewport =
+      typeof window !== 'undefined' && window.innerHeight > window.innerWidth;
+    const idealW = maxCameraFov ? (isPortraitViewport ? 1440 : 1920) : 1280;
+    const idealH = maxCameraFov ? (isPortraitViewport ? 1920 : 1440) : 720;
+
+    const buildVideoConstraints = (deviceId?: string): MediaTrackConstraints & { resizeMode?: string } => ({
+      ...(deviceId ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: targetFacing } }),
+      width: { ideal: idealW, min: 480 },
+      height: { ideal: idealH, min: 480 },
+      frameRate: { ideal: videoTargetFps, min: 30 },
+      ...(maxCameraFov ? { resizeMode: 'none' } : {}),
+    });
+
+    try {
+      let stream: MediaStream | null = null;
+      const cachedId = maxCameraFov ? readCachedWidestId() : null;
+
+      if (cachedId) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: buildVideoConstraints(cachedId) as MediaTrackConstraints,
+            audio: false,
+          });
+        } catch {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              video: { deviceId: { exact: cachedId } },
+              audio: false,
+            });
+          } catch {
+            stream = null;
+          }
+        }
+      }
+
+      if (!stream) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: buildVideoConstraints() as MediaTrackConstraints,
+            audio: false,
+          });
+        } catch {
+          stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: targetFacing },
+            audio: false,
+          });
+        }
+      }
+
+      // Check if phone exposes a dedicated physical ultra-wide lens (0.5x / 0.6x / Ultra Wide)
+      let activeTrack = stream.getVideoTracks()[0];
+      let activeLabel = activeTrack?.label || '';
+      if (maxCameraFov && typeof navigator.mediaDevices?.enumerateDevices === 'function') {
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          const videoInputs = devices.filter((d) => d.kind === 'videoinput' && d.deviceId);
+          const excludeLensRegex = /tele|telephoto|periscope|macro|depth|tof|bokeh|\bir\b/i;
+          const ultraWideRegex = /ultra[\s_-]?wide|0\.[56]x?|super[\s_-]?wide|wide[\s_-]?angle|fisheye/i;
+          const sideMatched = videoInputs.filter((d) => {
+            if (excludeLensRegex.test(d.label || '')) return false;
+            if (targetFacing === 'environment') {
+              return !/front|selfie|předn|predn|user/i.test(d.label || '');
+            }
+            return /front|selfie|předn|predn|user/i.test(d.label || '');
+          });
+          const ultraCandidate = sideMatched.find((d) => ultraWideRegex.test(d.label || ''));
+          const currentDeviceId = activeTrack?.getSettings?.().deviceId;
+          if (ultraCandidate && ultraCandidate.deviceId !== currentDeviceId) {
+            stream.getTracks().forEach((tr) => tr.stop());
+            try {
+              stream = await navigator.mediaDevices.getUserMedia({
+                video: buildVideoConstraints(ultraCandidate.deviceId) as MediaTrackConstraints,
+                audio: false,
+              });
+            } catch {
+              stream = await navigator.mediaDevices.getUserMedia({
+                video: { deviceId: { exact: ultraCandidate.deviceId } },
+                audio: false,
+              });
+            }
+            activeTrack = stream.getVideoTracks()[0];
+            activeLabel = ultraCandidate.label || activeTrack?.label || '';
+            writeCachedWidestId(ultraCandidate.deviceId);
+          }
+        } catch {
+          // keep current stream cleanly
+        }
+      }
+
+      if (activeTrack) {
+        const fovBadge = await maximizeTrackFieldOfView(activeTrack, videoTargetFps, maxCameraFov, activeLabel);
+        setCameraFovBadge(fovBadge);
       }
 
       mediaStreamRef.current = stream;
@@ -2456,12 +3666,21 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
         videoRef.current.play().catch(() => {});
       }
 
+      setTimeout(recomputeVideoBox, 120);
+
       // Smooth scroll viewport into view so climber can clearly see the active viewfinder
       setTimeout(() => {
         cameraContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }, 150);
     } catch {
-      setCameraError('Kamera není dostupná nebo byl zamítnut přístup. Zkontrolujte oprávnění.');
+      setCameraError(
+        pickLang(
+          lang,
+          'Kamera není dostupná nebo byl zamítnut přístup. Zkontrolujte oprávnění.',
+          'Camera unavailable or permission denied. Check permissions.',
+          'Kamera nicht verfügbar oder Zugriff verweigert. Berechtigungen prüfen.'
+        )
+      );
       setCameraActive(false);
     }
   };
@@ -2502,12 +3721,19 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       motionHeatmapRef.current = new Float32Array(W * H);
       manualWallScanRef.current = true;
       setWallBgReady(true);
-      setCalibrationSavedToast('✓ Pozadí stěny naskenováno — vstupte před kameru');
+      setCalibrationSavedToast(
+        pickLang(
+          lang,
+          '✓ Pozadí stěny naskenováno — vstupte před kameru',
+          '✓ Wall background scanned — step in front of camera',
+          '✓ Wandhintergrund gescannt — vor die Kamera treten'
+        )
+      );
       setTimeout(() => setCalibrationSavedToast(null), 2400);
     } catch {
       // ignore
     }
-  }, []);
+  }, [lang]);
 
   const toggleCamera = async () => {
     if (cameraActive) {
@@ -2568,7 +3794,14 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       setMicActive(true);
       return analyser;
     } catch {
-      setMicError('Mikrofon není dostupný nebo byl zamítnut.');
+      setMicError(
+        pickLang(
+          lang,
+          'Mikrofon není dostupný nebo byl zamítnut.',
+          'Microphone unavailable or permission denied.',
+          'Mikrofon nicht verfügbar oder Berechtigung verweigert.'
+        )
+      );
       setMicActive(false);
       return null;
     }
@@ -2602,7 +3835,14 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     soundScanAbortRef.current = false;
     setCountdownState('idle');
     setSoundScanState('sampling_ambient');
-    setSoundScanStatus('Krok 1/2: Měřím běžný hluk u stěny (buďte chvíli v klidu)...');
+    setSoundScanStatus(
+      pickLang(
+        lang,
+        'Krok 1/2: Měřím běžný hluk u stěny (buďte chvíli v klidu)...',
+        'Step 1/2: Measuring ambient noise at wall (keep quiet for a moment)...',
+        'Schritt 1/2: Umgebungsgeräusch an der Wand messen (kurz ruhig bleiben)...'
+      )
+    );
 
     const binCount = analyser.frequencyBinCount;
     const sampleRate = audioContextRef.current.sampleRate;
@@ -2649,7 +3889,14 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
 
     // Step 2: Listen up to 5 seconds for the wall start signal
     setSoundScanState('listening_signal');
-    setSoundScanStatus('Krok 2/2: Nyní spusťte startovní zvuk / pípnutí stěny!');
+    setSoundScanStatus(
+      pickLang(
+        lang,
+        'Krok 2/2: Nyní spusťte startovní zvuk / pípnutí stěny!',
+        'Step 2/2: Trigger the wall start sound / beep now!',
+        'Schritt 2/2: Startton / Piepton der Wand jetzt auslösen!'
+      )
+    );
 
     let bestBin = -1;
     let bestContrast = 0;
@@ -2726,10 +3973,24 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       } catch {
         // ignore
       }
-      setSoundScanStatus(`✓ Zvuk startu stěny naskenován (${peakFreqHz} Hz). Nyní můžete aktivovat senzor.`);
+      setSoundScanStatus(
+        pickLang(
+          lang,
+          `✓ Zvuk startu stěny naskenován (${peakFreqHz} Hz). Nyní můžete aktivovat senzor.`,
+          `✓ Wall start sound scanned (${peakFreqHz} Hz). You can arm the sensor now.`,
+          `✓ Startton gescannt (${peakFreqHz} Hz). Sensor kann jetzt aktiviert werden.`
+        )
+      );
       return true;
     } else {
-      setSoundScanStatus('Startovní tón nebyl zachycen dostatečně zřetelně. Přibližte telefon ke stěně nebo zkuste tlesknout.');
+      setSoundScanStatus(
+        pickLang(
+          lang,
+          'Startovní tón nebyl zachycen dostatečně zřetelně. Přibližte telefon ke stěně nebo zkuste tlesknout.',
+          'Start tone not captured clearly enough. Move phone closer to wall or try clapping.',
+          'Startton nicht klar genug erkannt. Telefon näher an die Wand halten oder klatschen.'
+        )
+      );
       return false;
     }
   };
@@ -2781,7 +4042,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     setIsFalseStart(false);
     setFalseStartReason(null);
 
-    if (startMode === 'camera_motion' && ifscStartWithCamera) {
+    if (startMode === 'camera_motion' && ifscStartWithCamera && !isFlyingHandStart) {
       if (trackedPoseRef.current.active && trackedPoseRef.current.foot.y >= startZoneY - 2.0) {
         footArmedBelowLineRef.current = true;
       }
@@ -2806,11 +4067,23 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     split1ZoneY,
     split2ZoneY,
     finishZoneY,
+    hasSplit1Gate,
+    hasSplit2Gate,
+    isSegmentTraining,
+    isFlyingHandStart,
     videoTrimMarginSec,
     autoSaveVideoOnFinish,
     includePoseInVideo,
     videoTimeMode,
     videoTargetFps,
+    soloEnabled: isSoloEnabled,
+    soloMode: soloConfig?.mode || 'full_climb',
+    soloAutoCamera: Boolean(soloConfig?.enabled && soloConfig.autoCameraTrigger),
+    soloLiveSplits: Boolean(soloConfig?.enabled && soloConfig.liveSplitCues),
+    soloFeedbackLevel: soloConfig?.feedbackLevel || 'coach',
+    soloPrepActive: soloPrepRemainingSec > 0,
+    soloRestActive: soloRestRemainingSec > 0,
+    hasFinishedRun: Boolean(finishedRun),
     enqueueVideoExport,
     startTimerNow,
     stopTimer,
@@ -2830,11 +4103,23 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     split1ZoneY,
     split2ZoneY,
     finishZoneY,
+    hasSplit1Gate,
+    hasSplit2Gate,
+    isSegmentTraining,
+    isFlyingHandStart,
     videoTrimMarginSec,
     autoSaveVideoOnFinish,
     includePoseInVideo,
     videoTimeMode,
     videoTargetFps,
+    soloEnabled: isSoloEnabled,
+    soloMode: soloConfig?.mode || 'full_climb',
+    soloAutoCamera: Boolean(soloConfig?.enabled && soloConfig.autoCameraTrigger),
+    soloLiveSplits: Boolean(soloConfig?.enabled && soloConfig.liveSplitCues),
+    soloFeedbackLevel: soloConfig?.feedbackLevel || 'coach',
+    soloPrepActive: soloPrepRemainingSec > 0,
+    soloRestActive: soloRestRemainingSec > 0,
+    hasFinishedRun: Boolean(finishedRun),
     enqueueVideoExport,
     startTimerNow,
     stopTimer,
@@ -3047,41 +4332,97 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
 
     let stopped = false;
 
-    const triggerLineEvents = (nextPose: TrackedPose, prevFootY: number | null, nowMs: number) => {
+    const triggerLineEvents = (
+      nextPose: TrackedPose,
+      prevFootY: number | null,
+      prevHandsY: number | null,
+      nowMs: number
+    ) => {
       const st = sensorStateRef.current;
       const liveElapsedMs = startTimeRef.current > 0 ? nowMs - startTimeRef.current : 0;
 
-      // PRE-START FOOT MONITORING (False Start detection during IFSC countdown OR Instant Start when armed)
+      // PRE-START MONITORING: Flying Hand Segment vs Foot/IFSC Start
       if (!st.isRunning && st.startMode === 'camera_motion') {
-        if (nextPose.foot.y >= st.startZoneY - 2.0) {
-          footArmedBelowLineRef.current = true;
-        }
-        const footCrossedUpward =
-          (prevFootY !== null && prevFootY >= st.startZoneY - 1.5 && nextPose.foot.y < st.startZoneY - 0.8) ||
-          (footArmedBelowLineRef.current && nextPose.foot.y < st.startZoneY - 1.1);
+        if (st.isFlyingHandStart) {
+          if (nextPose.hands.y >= st.startZoneY - 2.0) {
+            footArmedBelowLineRef.current = true;
+          }
+          const handCrossedUpward =
+            (prevHandsY !== null && prevHandsY >= st.startZoneY - 1.5 && nextPose.hands.y < st.startZoneY - 0.8) ||
+            (footArmedBelowLineRef.current && nextPose.hands.y < st.startZoneY - 1.1);
 
-        const isIfscPreStart =
-          st.ifscStartWithCamera &&
-          (st.countdownState === 'marks' || st.countdownState === 'ready' || st.countdownState === 'beeps');
+          if (st.countdownState === 'armed' && handCrossedUpward) {
+            footArmedBelowLineRef.current = false;
+            setLastLineTrigger('start');
+            setTimeout(() => setLastLineTrigger(null), 1200);
+            playIFSCStartTone();
+            st.startTimerNow(0.0, false);
+          }
+        } else {
+          if (nextPose.foot.y >= st.startZoneY - 2.0) {
+            footArmedBelowLineRef.current = true;
+          }
+          const footCrossedUpward =
+            (prevFootY !== null && prevFootY >= st.startZoneY - 1.5 && nextPose.foot.y < st.startZoneY - 0.8) ||
+            (footArmedBelowLineRef.current && nextPose.foot.y < st.startZoneY - 1.1);
 
-        if (isIfscPreStart && footCrossedUpward) {
-          setLastLineTrigger('start');
-          setTimeout(() => setLastLineTrigger(null), 1500);
-          st.handlePreBeepFalseStart();
-          return;
-        }
+          const isIfscPreStart =
+            (st.ifscStartWithCamera || st.soloEnabled) &&
+            (st.countdownState === 'marks' || st.countdownState === 'ready' || st.countdownState === 'beeps');
 
-        if (st.countdownState === 'armed' && footCrossedUpward) {
-          footArmedBelowLineRef.current = false;
-          setLastLineTrigger('start');
-          setTimeout(() => setLastLineTrigger(null), 1200);
-          playIFSCStartTone();
-          st.startTimerNow(0.125, false);
+          if (isIfscPreStart && footCrossedUpward) {
+            setLastLineTrigger('start');
+            setTimeout(() => setLastLineTrigger(null), 1500);
+            st.handlePreBeepFalseStart();
+            if (st.soloEnabled && st.soloFeedbackLevel !== 'silent') {
+              speakCoachCue(
+                pickLang(
+                  lang,
+                  'Ulitý start! Noha opustila blok před signálem.',
+                  'False start! Foot left start pad before signal.',
+                  'Fehlstart! Fuß verließ Startblock vor dem Signal.'
+                ),
+                lang
+              );
+            }
+            return;
+          }
+
+          // Solo Auto-Camera Trigger: starts IFSC countdown automatically once climber settles on start block (~1.4s)
+          if (
+            st.soloAutoCamera &&
+            st.countdownState === 'idle' &&
+            !st.soloPrepActive &&
+            !st.soloRestActive &&
+            !st.hasFinishedRun
+          ) {
+            if (nextPose.foot.y >= st.startZoneY - 3.5 && nextPose.confidence >= 28) {
+              if (!autoCamStableSinceRef.current) {
+                autoCamStableSinceRef.current = nowMs;
+              } else if (nowMs - autoCamStableSinceRef.current >= 1400) {
+                autoCamStableSinceRef.current = null;
+                triggerSoloStartRef.current(true);
+                return;
+              }
+            } else {
+              autoCamStableSinceRef.current = null;
+            }
+          } else {
+            autoCamStableSinceRef.current = null;
+          }
+
+          if (st.countdownState === 'armed' && footCrossedUpward) {
+            footArmedBelowLineRef.current = false;
+            setLastLineTrigger('start');
+            setTimeout(() => setLastLineTrigger(null), 1200);
+            playIFSCStartTone();
+            st.startTimerNow(0.125, false);
+          }
         }
       }
 
       // POST-BEEP REACTION MEASUREMENT: capture exact time when green foot dot leaves startZoneY
-      if (st.isRunning && ifscReactionPendingRef.current) {
+      if (st.isRunning && ifscReactionPendingRef.current && !st.isFlyingHandStart) {
         if (nextPose.foot.y >= st.startZoneY - 2.0) {
           footArmedBelowLineRef.current = true;
         }
@@ -3102,18 +4443,51 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
           if (measuredRt < 0.100) {
             isFalseStartRef.current = true;
             setIsFalseStart(true);
-            setFalseStartReason(`Ulilý start (${measuredRt.toFixed(3)}s < 0.100s)`);
+            setFalseStartReason(
+              pickLang(
+                lang,
+                `Ulitý start (${measuredRt.toFixed(3)}s < 0.100s)`,
+                `False start (${measuredRt.toFixed(3)}s < 0.100s)`,
+                `Fehlstart (${measuredRt.toFixed(3)}s < 0.100s)`
+              )
+            );
             playFalseStartAlarm();
-            setCalibrationSavedToast(`🚨 ULILÝ START! Reakce ${measuredRt.toFixed(3)}s (< 0.100s)`);
+            setCalibrationSavedToast(
+              pickLang(
+                lang,
+                `🚨 ULITÝ START! Reakce ${measuredRt.toFixed(3)}s (< 0.100s)`,
+                `🚨 FALSE START! Reaction ${measuredRt.toFixed(3)}s (< 0.100s)`,
+                `🚨 FEHLSTART! Reaktion ${measuredRt.toFixed(3)}s (< 0.100s)`
+              )
+            );
           } else {
-            setCalibrationSavedToast(`⚡ Reakce na startu: ${measuredRt.toFixed(3)}s`);
+            setCalibrationSavedToast(
+              pickLang(
+                lang,
+                `⚡ Reakce na startu: ${measuredRt.toFixed(3)}s`,
+                `⚡ Start reaction: ${measuredRt.toFixed(3)}s`,
+                `⚡ Startreaktion: ${measuredRt.toFixed(3)}s`
+              )
+            );
           }
           setTimeout(() => setCalibrationSavedToast(null), 2600);
+
+          // In Solo Reaction Drill mode, capture the explosive launch for 1.1s then auto-stop & report
+          if (st.soloEnabled && st.soloMode === 'reaction_drill') {
+            if (reactionDrillStopTimerRef.current) {
+              clearTimeout(reactionDrillStopTimerRef.current);
+            }
+            reactionDrillStopTimerRef.current = setTimeout(() => {
+              if (sensorStateRef.current.isRunning) {
+                sensorStateRef.current.stopTimer();
+              }
+            }, 1100);
+          }
         }
       }
 
-      // LINE 2 TRIGGER (SPLIT 1 - 5m / 3.3m): Red Hands dot crosses upward past split1ZoneY
-      if (st.isRunning && liveElapsedMs > 180 && !split1LineTriggeredRef.current) {
+      // AUTO SPLIT 1 TRIGGER (5m on both 15m wall and 10m wall)
+      if (st.isRunning && st.hasSplit1Gate && liveElapsedMs > 180 && !split1LineTriggeredRef.current) {
         if (nextPose.hands.y <= st.split1ZoneY + 0.5) {
           split1LineTriggeredRef.current = true;
           const splitSec = parseFloat((liveElapsedMs / 1000).toFixed(2));
@@ -3122,11 +4496,24 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
           playSplitChime();
           setLastLineTrigger('split1');
           setTimeout(() => setLastLineTrigger(null), 1200);
+          if (st.soloEnabled && st.soloLiveSplits) {
+            const paceRatio = st.hasSplit2Gate ? 0.31 : 0.48;
+            const ahead = splitSec <= soloTargetSecRef.current * paceRatio;
+            playPaceDeltaTone(ahead);
+            if (st.soloFeedbackLevel === 'coach') {
+              speakCoachCue(
+                ahead
+                  ? pickLang(lang, 'Náskok!', 'Ahead!', 'Vorsprung!')
+                  : pickLang(lang, 'Ztráta, zaber!', 'Behind, push!', 'Rückstand, zieh an!'),
+                lang
+              );
+            }
+          }
         }
       }
 
-      // LINE 3 TRIGGER (SPLIT 2 - 10m / 6.6m): Red Hands dot crosses upward past split2ZoneY
-      if (st.isRunning && liveElapsedMs > 450 && !split2LineTriggeredRef.current) {
+      // AUTO SPLIT 2 TRIGGER (10m gate ONLY on full 15m wall)
+      if (st.isRunning && st.hasSplit2Gate && liveElapsedMs > 450 && !split2LineTriggeredRef.current) {
         if (nextPose.hands.y <= st.split2ZoneY + 0.5) {
           split2LineTriggeredRef.current = true;
           const cumulativeSec = parseFloat((liveElapsedMs / 1000).toFixed(2));
@@ -3135,11 +4522,24 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
           playSplitChime();
           setLastLineTrigger('split2');
           setTimeout(() => setLastLineTrigger(null), 1200);
+          if (st.soloEnabled && st.soloLiveSplits) {
+            const ahead = cumulativeSec <= soloTargetSecRef.current * 0.66;
+            playPaceDeltaTone(ahead);
+            if (st.soloFeedbackLevel === 'coach') {
+              speakCoachCue(
+                ahead
+                  ? pickLang(lang, 'Výborně, do topu!', 'Great, to the top!', 'Stark, ab zum Top!')
+                  : pickLang(lang, 'Zaber na konec!', 'Push to finish!', 'Endspurt!'),
+                lang
+              );
+            }
+          }
         }
       }
 
-      // LINE 4 TRIGGER (TOP FINISH - 15m / 10m): Red Hands dot crosses/exceeds finishZoneY -> STOP CHRONO & SAVE
-      if (st.isRunning && liveElapsedMs > 900) {
+      // TOP FINISH TRIGGER: Red Hands dot crosses/exceeds finishZoneY -> STOP CHRONO & SAVE
+      const minFinishMs = st.isSegmentTraining ? 380 : 900;
+      if (st.isRunning && liveElapsedMs > minFinishMs) {
         if (nextPose.hands.y <= st.finishZoneY + 0.5) {
           setLastLineTrigger('finish');
           setTimeout(() => setLastLineTrigger(null), 1200);
@@ -3336,6 +4736,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 const pose = smoothPose(chosenRaw);
                 const others = rawPoses.filter((_, idx) => idx !== selectedIdx).map((p) => p.body);
                 const prevFootY = prevFootYRef.current;
+                const prevHandsY = prevHandsYRef.current;
                 trackedPoseRef.current = pose;
                 prevFootYRef.current = pose.foot.y;
                 prevHandsYRef.current = pose.hands.y;
@@ -3361,7 +4762,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   setSecondaryPoses(others);
                 }
 
-                triggerLineEvents(pose, prevFootY, nowMs);
+                triggerLineEvents(pose, prevFootY, prevHandsY, nowMs);
                 return;
               } else if (lock) {
                 // Locked climber temporarily occluded while passerby walks outside corridor: DO NOT switch to passerby!
@@ -3603,6 +5004,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
 
           candidateBodiesRef.current = [nextPose.body];
           const prevFootY = prevFootYRef.current;
+          const prevHandsY = prevHandsYRef.current;
           trackedPoseRef.current = nextPose;
           prevFootYRef.current = nextPose.foot.y;
           prevHandsYRef.current = nextPose.hands.y;
@@ -3627,7 +5029,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
             setSecondaryPoses([]);
           }
 
-          triggerLineEvents(nextPose, prevFootY, nowMs);
+          triggerLineEvents(nextPose, prevFootY, prevHandsY, nowMs);
         } else {
           candidateBodiesRef.current = [];
           if (trackedPoseRef.current.active && nowMs - lastMotionUpdateRef.current > 240) {
@@ -3711,7 +5113,14 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   // Gesture 1: Swipe Left (1 finger) -> Save Run / Video in Background (or Calibration)
   const handleGestureSave = async () => {
     if (isRunning) {
-      showGestureFeedback('Nejprve dokončete výlez (stop), poté přejetím doleva uložíte.');
+      showGestureFeedback(
+        pickLang(
+          lang,
+          'Nejprve dokončete výlez (stop), poté přejetím doleva uložíte.',
+          'Finish the climb (stop) first, then swipe left to save.',
+          'Lauf erst beenden (Stopp), dann zum Speichern nach links wischen.'
+        )
+      );
       return;
     }
     if (finishedRun) {
@@ -3720,10 +5129,12 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     }
     if (isAiCameraMode && isCalibrating) {
       saveCalibrationExplicit();
-      showGestureFeedback(`✓ Kalibrace linií uložena`);
+      showGestureFeedback(`✓ ${pickLang(lang, 'Kalibrace linií uložena', 'Line calibration saved', 'Linienkalibrierung gespeichert')}`);
       return;
     }
-    showGestureFeedback('Žádný dokončený pokus k uložení.');
+    showGestureFeedback(
+      pickLang(lang, 'Žádný dokončený pokus k uložení.', 'No finished attempt to save.', 'Kein abgeschlossener Versuch zum Speichern.')
+    );
   };
 
   // Gesture 2: Two-finger Swipe Right -> Delete Run & Video
@@ -3732,7 +5143,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       resetTimer();
       setFinishedRun(null);
       setRecordedVideoUrl(null);
-      showGestureFeedback('🗑️ Rozběhnutý pokus zrušen a smazán');
+      showGestureFeedback(`🗑️ ${pickLang(lang, 'Rozběhnutý pokus zrušen a smazán', 'Active run cancelled & deleted', 'Laufender Versuch abgebrochen & gelöscht')}`);
       return;
     }
     if (finishedRun) {
@@ -3740,10 +5151,12 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       handleDeleteRunAttempt();
       setElapsedMs(0);
       setRecordedVideoUrl(null);
-      showGestureFeedback('🗑️ Pokus i videozáznam smazány');
+      showGestureFeedback(`🗑️ ${pickLang(lang, 'Pokus i videozáznam smazány', 'Run and video deleted', 'Versuch und Video gelöscht')}`);
       return;
     }
-    showGestureFeedback('Žádný pokus ke smazání.');
+    showGestureFeedback(
+      pickLang(lang, 'Žádný pokus ke smazání.', 'No attempt to delete.', 'Kein Versuch zum Löschen.')
+    );
   };
 
   // Gesture 3: Swipe Up (1 finger) -> Restart Timer
@@ -3756,14 +5169,14 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     split2TimeRef.current = null;
     prevFootYRef.current = null;
     prevHandsYRef.current = null;
-    showGestureFeedback('🔄 Časomíra restartována (00.000s)');
+    showGestureFeedback(`🔄 ${pickLang(lang, 'Časomíra restartována', 'Timer reset', 'Timer zurückgesetzt')} (00.000s)`);
   };
 
   // Gesture 4: Swipe Down (1 finger) -> Exit Fullscreen Camera / Exit Camera Mode
   const handleGestureExitMode = () => {
     if (isCameraExpanded) {
       setIsCameraExpanded(false);
-      showGestureFeedback('↙️ Zmenšeno z celé obrazovky');
+      showGestureFeedback(`↙️ ${pickLang(lang, 'Zmenšeno z celé obrazovky', 'Exited fullscreen', 'Vollbild beendet')}`);
       return;
     }
     if (mediaStreamRef.current) {
@@ -3776,7 +5189,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     if (startMode === 'camera_motion') {
       setStartMode('manual');
     }
-    showGestureFeedback('📷 Režim kamery ukončen');
+    showGestureFeedback(`📷 ${pickLang(lang, 'Režim kamery ukončen', 'Camera mode exited', 'Kameramodus beendet')}`);
   };
 
   const handleViewportTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
@@ -3912,7 +5325,14 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
         if (dx < 0) {
           void handleGestureSave();
         } else {
-          showGestureFeedback('Pro smazání přejeďte DOPRAVA DVĚMA prsty 👉👉');
+          showGestureFeedback(
+            pickLang(
+              lang,
+              'Pro smazání přejeďte DOPRAVA DVĚMA prsty 👉👉',
+              'Swipe RIGHT with TWO fingers to delete 👉👉',
+              'Zum Löschen mit ZWEI Fingern nach RECHTS wischen 👉👉'
+            )
+          );
         }
       } else if (absY >= 65 && absY > absX * 1.25) {
         if (dy < 0) {
@@ -3942,7 +5362,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
             }`}
           >
-            15m Dospělí
+            {pickLang(lang, '15m Dospělí', '15m Adults', '15m Erwachsene')}
           </button>
           <button
             onClick={() => onSelectCategory('youth_u15')}
@@ -4007,7 +5427,9 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       <div className="relative flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs">
         <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
           <Users className="w-3.5 h-3.5 text-red-500 shrink-0" />
-          <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 shrink-0">Lezec:</span>
+          <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 shrink-0">
+            {pickLang(lang, 'Lezec:', 'Climber:', 'Kletterer:')}
+          </span>
           {climberProfiles.slice(0, 4).map((p) => {
             const isActive = p.id === profile.id;
             return (
@@ -4035,7 +5457,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               setShowClimberSwitcher((prev) => !prev);
             }}
             className="min-h-[32px] px-2.5 py-1 rounded-xl font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors flex items-center gap-1 disabled:opacity-50"
-            title="Další lezci nebo rychlé přidání lezce"
+            title={pickLang(lang, 'Další lezci nebo rychlé přidání lezce', 'More climbers or quick add', 'Weitere Kletterer oder schnell hinzufügen')}
           >
             {climberProfiles.length > 4 ? (
               <>
@@ -4045,7 +5467,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
             ) : (
               <>
                 <UserPlus className="w-3.5 h-3.5" />
-                <span className="hidden xs:inline">Další</span>
+                <span className="hidden xs:inline">{pickLang(lang, 'Další', 'More', 'Mehr')}</span>
               </>
             )}
           </button>
@@ -4062,7 +5484,11 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
             }`}
           >
             <Camera className="w-4 h-4" />
-            <span>{cameraActive ? 'Kamera aktivní' : 'Aktivovat kameru'}</span>
+            <span>
+              {cameraActive
+                ? pickLang(lang, 'Kamera aktivní', 'Camera Active', 'Kamera aktiv')
+                : pickLang(lang, 'Aktivovat kameru', 'Enable Camera', 'Kamera aktivieren')}
+            </span>
           </button>
 
           {cameraActive && (
@@ -4082,10 +5508,15 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                         ? 'bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 border-red-300 dark:border-red-900'
                         : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-transparent hover:bg-slate-200'
                     }`}
-                    title="Kalibrace linií Start, 5m/3.3m, 10m/6.6m a Cíl"
+                    title={pickLang(
+                      lang,
+                      'Kalibrace spodní a horní linie (mezičasy se dopočítají automaticky)',
+                      'Calibrate bottom and top lines (splits auto-calculated)',
+                      'Untere und obere Linie kalibrieren (Zwischenzeiten automatisch)'
+                    )}
                   >
                     <Sliders className="w-3.5 h-3.5" />
-                    <span>Kalibrace</span>
+                    <span>{pickLang(lang, 'Kalibrace', 'Calibrate', 'Kalibrieren')}</span>
                   </button>
 
                   <button
@@ -4096,10 +5527,15 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                         ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 border-blue-300 dark:border-blue-800'
                         : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-transparent hover:bg-slate-200'
                     }`}
-                    title="Naskenovat prázdnou stěnu pro přesnější AI sledování"
+                    title={pickLang(
+                      lang,
+                      'Naskenovat prázdnou stěnu pro přesnější AI sledování',
+                      'Scan empty wall for sharper AI tracking',
+                      'Leere Wand für präziseres KI-Tracking scannen'
+                    )}
                   >
                     <Crosshair className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Naskenovat stěnu</span>
+                    <span className="hidden sm:inline">{pickLang(lang, 'Naskenovat stěnu', 'Scan wall', 'Wand scannen')}</span>
                   </button>
 
                   <button
@@ -4118,15 +5554,20 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                         ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-400 animate-pulse'
                         : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-transparent hover:bg-slate-200'
                     }`}
-                    title="Kliknutím na osobu v obraze ji zafixujete, aby kolemjdoucí nenarušili sledování"
+                    title={pickLang(
+                      lang,
+                      'Kliknutím na osobu v obraze ji zafixujete, aby kolemjdoucí nenarušili sledování',
+                      'Tap a person in frame to lock tracking and ignore passersby',
+                      'Person im Bild antippen zum Fixieren (Passanten ignorieren)'
+                    )}
                   >
                     {lockedClimber ? <Lock className="w-3.5 h-3.5 text-emerald-500" /> : <Unlock className="w-3.5 h-3.5" />}
                     <span>
                       {lockedClimber
-                        ? 'Zafixováno'
+                        ? pickLang(lang, 'Zafixováno', 'Locked', 'Fixiert')
                         : isPickingClimber
-                        ? 'Klepni na lezce'
-                        : 'Zafixovat osobu'}
+                        ? pickLang(lang, 'Klepni na lezce', 'Tap climber', 'Kletterer antippen')
+                        : pickLang(lang, 'Zafixovat osobu', 'Lock person', 'Person fixieren')}
                     </span>
                   </button>
                 </>
@@ -4140,15 +5581,19 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     ? 'bg-emerald-600 text-white border-emerald-500 shadow-sm'
                     : 'bg-slate-900 dark:bg-slate-800 text-white border-slate-700 hover:bg-slate-800'
                 }`}
-                title="Roztáhnout kameru přes celý displej"
+                title={pickLang(lang, 'Roztáhnout kameru přes celý displej', 'Expand camera fullscreen', 'Kamera im Vollbild')}
               >
                 {isCameraExpanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Expand className="w-3.5 h-3.5" />}
-                <span>{isCameraExpanded ? 'Zmenšit' : 'Celý displej'}</span>
+                <span>
+                  {isCameraExpanded
+                    ? pickLang(lang, 'Zmenšit', 'Exit Full', 'Verkleinern')
+                    : pickLang(lang, 'Celý displej', 'Fullscreen', 'Vollbild')}
+                </span>
               </button>
 
               <button
                 onClick={switchCameraFacing}
-                title="Otočit kameru (Přední / Zadní)"
+                title={pickLang(lang, 'Otočit kameru (Přední / Zadní)', 'Flip camera (Front / Back)', 'Kamera wechseln (Vorne / Hinten)')}
                 className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center hover:bg-slate-200 transition-colors"
               >
                 <RefreshCw className="w-4 h-4" />
@@ -4182,7 +5627,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 type="text"
                 value={newClimberName}
                 onChange={(e) => setNewClimberName(e.target.value)}
-                placeholder="Nový lezec (např. Jana Nová)..."
+                placeholder={pickLang(lang, 'Nový lezec (např. Jana Nová)...', 'New climber name...', 'Neuer Kletterer...')}
                 className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-white outline-none focus:border-red-500"
               />
               <button
@@ -4190,62 +5635,255 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1"
               >
                 <UserPlus className="w-3.5 h-3.5" />
-                <span>Přidat</span>
+                <span>{pickLang(lang, 'Přidat', 'Add', 'Hinzufügen')}</span>
               </button>
             </form>
           </div>
         )}
       </div>
 
-      {/* Non-blocking Background Video Export & Cloud Ready Banner (normal view) */}
-      {(bgExportUi.pendingCount > 0 || bgExportUi.finishedToast || bgExportUi.readyShareJob) && !isCameraExpanded && (
-        <div className="px-3 py-2 rounded-2xl bg-slate-900 text-white border border-slate-700/80 shadow-md flex flex-wrap items-center justify-between gap-2 text-xs">
-          {bgExportUi.pendingCount > 0 ? (
-            <div className="flex items-center gap-2 font-bold text-amber-300">
-              <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-              <span>
-                Ukládám video na pozadí ({bgExportUi.pendingCount}): {bgExportUi.activeLabel}
-              </span>
-            </div>
-          ) : bgExportUi.readyShareJob ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 w-full">
-              <span className="font-bold text-blue-200">
-                ☁️ Připraveno pro Disk: {bgExportUi.readyShareJob.filename}
-              </span>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => void handleTriggerReadyShare()}
-                  className="px-2.5 py-1 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold flex items-center gap-1"
-                >
-                  <Cloud className="w-3.5 h-3.5" />
-                  <span>Odeslat</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDownloadReadyShare}
-                  className="px-2.5 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Stáhnout</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setBgExportUi((prev) => ({ ...prev, readyShareJob: null }))}
-                  className="p-1 text-slate-400 hover:text-white"
-                >
-                  <X className="w-4 h-4" />
-                </button>
+      {/* Active Solo Headphone Coach Status Strip (normal view) */}
+      {isSoloEnabled && !isCameraExpanded && (
+        <div className="px-3 py-2 rounded-2xl bg-gradient-to-r from-red-950 via-slate-900 to-slate-900 text-white border border-red-500/40 shadow-sm flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <Headphones className="w-4 h-4 text-red-400 shrink-0" />
+            <div className="min-w-0">
+              <div className="font-black flex items-center gap-1.5 flex-wrap">
+                <span>
+                  {pickLang(lang, 'Sólo kouč', 'Solo Coach', 'Solo-Coach')} (
+                  {soloConfig?.mode === 'reaction_drill'
+                    ? pickLang(lang, 'Reakce', 'Reaction', 'Reaktion')
+                    : pickLang(lang, 'Výlez', 'Climb', 'Lauf')}
+                  )
+                </span>
+                {soloPrepRemainingSec > 0 ? (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 font-mono text-[10px] font-black animate-pulse">
+                    {pickLang(lang, 'NÁSTUP', 'WALK-UP', 'ANLAUF')} {soloPrepRemainingSec}s
+                  </span>
+                ) : soloRestRemainingSec > 0 ? (
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-500 text-slate-950 font-mono text-[10px] font-black">
+                    {pickLang(lang, 'PAUZA', 'REST', 'PAUSE')} {Math.floor(soloRestRemainingSec / 60)}:{String(soloRestRemainingSec % 60).padStart(2, '0')}
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-emerald-300 font-bold">
+                    {soloConfig?.headphoneButtonTrigger ? pickLang(lang, '🎧 Sluchátko', '🎧 Headphone', '🎧 Kopfhörer') : ''}
+                    {soloConfig?.voiceCommandTrigger
+                      ? ` · 🎙️ ${
+                          soloVoiceStatus === 'listening'
+                            ? pickLang(lang, 'Poslouchám „Start“', 'Listening "Start"', 'Höre „Start“')
+                            : pickLang(lang, 'Hlas', 'Voice', 'Stimme')
+                        }`
+                      : ''}
+                    {soloConfig?.autoCameraTrigger ? pickLang(lang, ' · 👁️ Auto-start', ' · 👁️ Auto-start', ' · 👁️ Auto-Start') : ''}
+                  </span>
+                )}
+              </div>
+              <div className="text-[10px] text-slate-300">
+                {pickLang(lang, 'Cíl', 'Target', 'Ziel')} {soloTargetSec.toFixed(2)}s ·{' '}
+                {soloConfig?.autoRecordVideo
+                  ? pickLang(lang, '🎥 Video se natáčí samo', '🎥 Auto-recording video', '🎥 Video nimmt automatisch auf')
+                  : pickLang(lang, 'Bez videa', 'No video', 'Ohne Video')}
               </div>
             </div>
-          ) : (
-            <div className="flex items-center gap-2 font-bold text-emerald-300">
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
-              <span>{bgExportUi.finishedToast}</span>
-            </div>
-          )}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {soloRestRemainingSec > 0 && (
+              <button
+                type="button"
+                onClick={skipSoloRest}
+                className="px-2.5 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px]"
+              >
+                {pickLang(lang, 'Přeskočit pauzu', 'Skip rest', 'Pause überspringen')}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => triggerSoloStartSequence(true)}
+              disabled={isRunning}
+              className="px-2.5 py-1 rounded-xl bg-red-600 hover:bg-red-500 disabled:opacity-40 text-white font-bold text-[11px]"
+            >
+              {soloPrepRemainingSec > 0
+                ? pickLang(lang, 'Zrušit', 'Cancel', 'Abbrechen')
+                : pickLang(lang, 'Start hned', 'Start now', 'Jetzt starten')}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (soloConfig) {
+                  const next = { ...soloConfig, enabled: false };
+                  saveSoloConfig(next);
+                  onSoloConfigChange?.(next);
+                }
+                clearSoloPrepTimers();
+                stopHeadphoneRemoteControl();
+              }}
+              className="px-2 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-[11px]"
+              title={pickLang(lang, 'Ukončit sólo režim', 'Stop solo mode', 'Solo-Modus beenden')}
+            >
+              {pickLang(lang, 'Ukončit', 'Stop', 'Beenden')}
+            </button>
+          </div>
         </div>
       )}
+
+      {/* Active Segment Headphone Remote Control Strip (when Solo mode is off & Headphone Start is active on Segment) */}
+      {!isSoloEnabled && isSegmentTraining && activeSegment.headphoneStart && !isCameraExpanded && (
+        <div className="px-3 py-2 rounded-2xl bg-gradient-to-r from-blue-950 via-slate-900 to-slate-900 text-white border border-blue-500/40 shadow-sm flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            <Headphones className="w-4 h-4 text-blue-400 shrink-0" />
+            <div className="min-w-0">
+              <div className="font-black flex items-center gap-1.5 flex-wrap">
+                <span>
+                  {pickLang(lang, 'Start sluchátkem', 'Headphone Start', 'Kopfhörer-Start')} · {activeSegment.label}
+                </span>
+                {soloPrepRemainingSec > 0 ? (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-500 text-slate-950 font-mono text-[10px] font-black animate-pulse">
+                    {pickLang(lang, 'NÁSTUP', 'WALK-UP', 'ANLAUF')} {soloPrepRemainingSec}s
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-blue-300 font-bold">
+                    {isFlyingHandStart
+                      ? pickLang(lang, '🎧 Kliknutí aktivuje spodní linii', '🎧 Click arms bottom hand line', '🎧 Klick macht untere Linie scharf')
+                      : pickLang(lang, '🎧 Kliknutí spustí IFSC start', '🎧 Click starts IFSC countdown', '🎧 Klick startet IFSC-Countdown')}
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => triggerSoloStartSequence(true)}
+              disabled={isRunning}
+              className="px-2.5 py-1 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-40 text-white font-bold text-[11px]"
+            >
+              {soloPrepRemainingSec > 0 || countdownState === 'armed' || countdownState === 'marks' || countdownState === 'ready' || countdownState === 'beeps'
+                ? pickLang(lang, 'Zrušit', 'Cancel', 'Abbrechen')
+                : isFlyingHandStart
+                ? pickLang(lang, 'Aktivovat hned', 'Arm now', 'Jetzt scharf')
+                : pickLang(lang, 'Start hned', 'Start now', 'Jetzt starten')}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const next = { ...activeSegment, headphoneStart: false };
+                saveWallSegmentConfig(next);
+                onWallSegmentChange?.(next);
+                clearSoloPrepTimers();
+              }}
+              className="px-2 py-1 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-[11px]"
+              title={pickLang(lang, 'Vypnout startování sluchátkem', 'Disable headphone start', 'Kopfhörer-Start deaktivieren')}
+            >
+              {pickLang(lang, 'Vypnout', 'Off', 'Aus')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Non-blocking Background Video Export, Phone Save Queue & Cloud Ready Banner (normal view) */}
+      {(bgExportUi.pendingCount > 0 ||
+        bgExportUi.readyDownloads.length > 0 ||
+        bgExportUi.readyShareJob ||
+        bgExportUi.finishedToast) &&
+        !isCameraExpanded && (
+          <div className="px-3 py-2 rounded-2xl bg-slate-900 text-white border border-slate-700/80 shadow-md space-y-1.5 text-xs">
+            {bgExportUi.pendingCount > 0 && (
+              <div className="flex items-center gap-2 font-bold text-amber-300">
+                <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                <span>
+                  {pickLang(lang, 'Zpracovávám video v telefonu', 'Processing video on device', 'Verarbeite Video auf Gerät')} ({bgExportUi.pendingCount}): {bgExportUi.activeLabel}
+                </span>
+              </div>
+            )}
+
+            {bgExportUi.readyDownloads.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+                <span className="font-bold text-emerald-300">
+                  📱 {pickLang(lang, 'Připraveno k uložení do telefonu', 'Ready to save to device', 'Bereit zum Speichern aufs Gerät')} (
+                  {bgExportUi.readyDownloads.length === 1
+                    ? bgExportUi.readyDownloads[0].filename
+                    : `${bgExportUi.readyDownloads.length} ${pickLang(lang, 'videa', 'videos', 'Videos')}`}
+                  )
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleSaveAllReadyDownloads}
+                    className="px-2.5 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {bgExportUi.readyDownloads.length > 1
+                        ? `${pickLang(lang, 'Uložit vše', 'Save all', 'Alle speichern')} (${bgExportUi.readyDownloads.length})`
+                        : pickLang(lang, 'Uložit do telefonu', 'Save to device', 'Auf Gerät speichern')}
+                    </span>
+                  </button>
+                  {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleShareReadyDownloads()}
+                      className="px-2.5 py-1 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold flex items-center gap-1"
+                      title={pickLang(lang, 'Uložit do Galerie / Fotek nebo sdílet', 'Save to Gallery / Photos or share', 'In Galerie / Fotos speichern oder teilen')}
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      <span>{pickLang(lang, 'Do Galerie', 'To Gallery', 'In Galerie')}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setBgExportUi((prev) => ({ ...prev, readyDownloads: [] }))}
+                    className="p-1 text-slate-400 hover:text-white"
+                    title={pickLang(lang, 'Skrýt (videa zůstávají v Deníku časů)', 'Hide (videos stay in Logbook)', 'Ausblenden (Videos bleiben im Logbuch)')}
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {bgExportUi.readyShareJob && (
+              <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+                <span className="font-bold text-blue-200">
+                  ☁️ {pickLang(lang, 'Připraveno pro Disk', 'Ready for Drive', 'Bereit für Drive')}: {bgExportUi.readyShareJob.filename}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void handleTriggerReadyShare()}
+                    className="px-2.5 py-1 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold flex items-center gap-1"
+                  >
+                    <Cloud className="w-3.5 h-3.5" />
+                    <span>{pickLang(lang, 'Odeslat', 'Send', 'Senden')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadReadyShare}
+                    className="px-2.5 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{pickLang(lang, 'Do telefonu', 'To device', 'Auf Gerät')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setBgExportUi((prev) => ({ ...prev, readyShareJob: null }))}
+                    className="p-1 text-slate-400 hover:text-white"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {bgExportUi.finishedToast && (
+              <div className="flex items-center gap-2 font-bold text-emerald-300">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{bgExportUi.finishedToast}</span>
+              </div>
+            )}
+          </div>
+        )}
 
       {cameraError && (
         <p className="text-xs text-amber-600 bg-amber-50 dark:bg-amber-950/30 p-2.5 rounded-2xl border border-amber-200 dark:border-amber-900">
@@ -4263,7 +5901,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               </div>
               <div>
                 <div className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <span>Skenování startovního zvuku u stěny</span>
+                  <span>{pickLang(lang, 'Skenování startovního zvuku u stěny', 'Wall Start Sound Scanner', 'Wand-Startton-Scanner')}</span>
                   {scannedSoundProfile && (
                     <span className="text-[11px] font-mono font-bold text-emerald-600 dark:text-emerald-400">
                       · {scannedSoundProfile.peakFreqHz} Hz
@@ -4272,8 +5910,18 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 </div>
                 <p className="text-[11px] text-slate-500">
                   {scannedSoundProfile
-                    ? `Uložen profil pípáku stěny (hluk okolí ${scannedSoundProfile.ambientRms}, cílový tón ${scannedSoundProfile.peakFreqHz} Hz)`
-                    : 'Nejprve naskenujte zvuk startu přímo u stěny, aby časomíra ignorovala běžný hluk v hale.'}
+                    ? pickLang(
+                        lang,
+                        `Uložen profil pípáku stěny (hluk okolí ${scannedSoundProfile.ambientRms}, cílový tón ${scannedSoundProfile.peakFreqHz} Hz)`,
+                        `Wall beeper saved (ambient ${scannedSoundProfile.ambientRms}, target ${scannedSoundProfile.peakFreqHz} Hz)`,
+                        `Signalton gespeichert (Umgebung ${scannedSoundProfile.ambientRms}, Ziel ${scannedSoundProfile.peakFreqHz} Hz)`
+                      )
+                    : pickLang(
+                        lang,
+                        'Nejprve naskenujte zvuk startu přímo u stěny, aby časomíra ignorovala běžný hluk v hale.',
+                        'First scan the wall start tone so the timer ignores gym background noise.',
+                        'Scannen Sie zuerst den Startton an der Wand, damit Hallenlärm ignoriert wird.'
+                      )}
                 </p>
               </div>
             </div>
@@ -4288,12 +5936,12 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 <Volume2 className="w-3.5 h-3.5" />
                 <span>
                   {soundScanState === 'sampling_ambient'
-                    ? '1/2 Měřím hluk...'
+                    ? pickLang(lang, '1/2 Měřím hluk...', '1/2 Measuring noise...', '1/2 Messe Rauschen...')
                     : soundScanState === 'listening_signal'
-                    ? '2/2 Spusťte pípnutí!'
+                    ? pickLang(lang, '2/2 Spusťte pípnutí!', '2/2 Trigger beep!', '2/2 Piepton auslösen!')
                     : scannedSoundProfile
-                    ? 'Přeskenovat zvuk'
-                    : 'Naskenovat zvuk stěny'}
+                    ? pickLang(lang, 'Přeskenovat zvuk', 'Rescan sound', 'Ton neu scannen')
+                    : pickLang(lang, 'Naskenovat zvuk stěny', 'Scan wall sound', 'Wandton scannen')}
                 </span>
               </button>
 
@@ -4302,7 +5950,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   type="button"
                   onClick={clearScannedSoundProfile}
                   className="min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-red-600 font-bold"
-                  title="Vymazat naskenovaný zvuk"
+                  title={pickLang(lang, 'Vymazat naskenovaný zvuk', 'Clear scanned sound', 'Gescannten Ton löschen')}
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                 </button>
@@ -4336,8 +5984,13 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
                 <span>
                   {scannedSoundProfile
-                    ? `Shoda se zvukem stěny (${scannedSoundProfile.peakFreqHz} Hz)`
-                    : 'Živá úroveň mikrofonu'}
+                    ? pickLang(
+                        lang,
+                        `Shoda se zvukem stěny (${scannedSoundProfile.peakFreqHz} Hz)`,
+                        `Match with wall sound (${scannedSoundProfile.peakFreqHz} Hz)`,
+                        `Übereinstimmung (${scannedSoundProfile.peakFreqHz} Hz)`
+                      )
+                    : pickLang(lang, 'Živá úroveň mikrofonu', 'Live microphone level', 'Live-Mikrofonpegel')}
                 </span>
                 <span className="font-bold text-slate-700 dark:text-slate-300">
                   {liveSoundMetrics.freqHz > 0 ? `${liveSoundMetrics.freqHz} Hz · ` : ''}
@@ -4383,370 +6036,454 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     <span>REC {(elapsedMs / 1000).toFixed(1)}s</span>
                   </div>
                 ) : (
-                  <div className="px-2.5 py-1 rounded-full bg-slate-800 text-emerald-400 font-mono text-[11px] font-bold border border-emerald-500/30 flex items-center gap-1.5">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                    <span>HLEDÁČEK ({facingMode === 'environment' ? 'Zadní' : 'Přední'})</span>
-                  </div>
-                )}
+                    <div className="px-2.5 py-1 rounded-full bg-slate-800 text-emerald-400 font-mono text-[11px] font-bold border border-emerald-500/30 flex items-center gap-1.5">
+                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                      <span>
+                        {pickLang(lang, 'HLEDÁČEK', 'VIEWFINDER', 'SUCHER')} (
+                        {facingMode === 'environment'
+                          ? pickLang(lang, 'Zadní', 'Back', 'Rückkamera')
+                          : pickLang(lang, 'Přední', 'Front', 'Frontkamera')}
+                        )
+                      </span>
+                      {cameraFovBadge && (
+                        <span className="text-[10px] text-sky-300 font-semibold border-l border-slate-700 pl-1.5">
+                          {cameraFovBadge}
+                        </span>
+                      )}
+                    </div>
+                  )}
 
-                {isAiCameraMode && (
-                  <span
-                    className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
-                      poseEngineState === 'mediapipe'
-                        ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-300'
+                  {isAiCameraMode && (
+                    <span
+                      className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
+                        poseEngineState === 'mediapipe'
+                          ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-300'
+                          : poseEngineState === 'loading'
+                          ? 'bg-amber-950/70 border-amber-500/40 text-amber-300'
+                          : 'bg-slate-800 border-slate-700 text-slate-300'
+                      }`}
+                    >
+                      {poseEngineState === 'mediapipe'
+                        ? pickLang(lang, '🧠 AI Kostra', '🧠 AI Skeleton', '🧠 KI-Skelett')
                         : poseEngineState === 'loading'
-                        ? 'bg-amber-950/70 border-amber-500/40 text-amber-300'
-                        : 'bg-slate-800 border-slate-700 text-slate-300'
+                        ? pickLang(lang, '⏳ Načítám AI...', '⏳ Loading AI...', '⏳ Lade KI...')
+                        : pickLang(lang, 'Záložní detekce', 'Fallback tracking', 'Fallback-Erkennung')}
+                    </span>
+                  )}
+
+                  {isFalseStart && (
+                    <div className="px-2.5 py-1 bg-red-600 text-white font-black text-xs uppercase rounded-full shadow-sm animate-bounce">
+                      {pickLang(lang, 'ULITÝ START!', 'FALSE START!', 'FEHLSTART!')}
+                    </div>
+                  )}
+
+                  <span className="text-slate-400 text-[11px] font-medium hidden sm:inline">
+                    {categoryName} ({routeDef.heightMeters}m)
+                  </span>
+                </div>
+
+                {/* Real-time AI Kamera Limb Coordinates */}
+                <div className="flex items-center gap-1.5 text-[11px] font-mono">
+                  {isAiCameraMode && (
+                    <>
+                      <div
+                        className={`px-2 py-0.5 rounded-lg border flex items-center gap-1 ${
+                          trackedPose.active
+                            ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
+                            : 'bg-slate-950 border-slate-800 text-slate-500'
+                        }`}
+                        title={pickLang(lang, 'Pozice nohy (zelená tečka)', 'Foot position (green dot)', 'Fußposition (grüner Punkt)')}
+                      >
+                        <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                        <span>{trackedPose.active ? `${Math.round(trackedPose.foot.y)}%` : '—'}</span>
+                      </div>
+                      <div
+                        className={`px-2 py-0.5 rounded-lg border flex items-center gap-1 ${
+                          trackedPose.active
+                            ? 'bg-blue-950/60 border-blue-500/50 text-blue-300'
+                            : 'bg-slate-950 border-slate-800 text-slate-500'
+                        }`}
+                        title={pickLang(lang, 'Pozice těla (modrá tečka)', 'Body position (blue dot)', 'Körperposition (blauer Punkt)')}
+                      >
+                        <span className="w-2 h-2 rounded-full bg-blue-400" />
+                        <span>{trackedPose.active ? `${Math.round(trackedPose.body.y)}%` : '—'}</span>
+                      </div>
+                      <div
+                        className={`px-2 py-0.5 rounded-lg border flex items-center gap-1 ${
+                          trackedPose.active
+                            ? 'bg-red-950/60 border-red-500/50 text-red-300'
+                            : 'bg-slate-950 border-slate-800 text-slate-500'
+                        }`}
+                        title={pickLang(lang, 'Pozice rukou (červená tečka)', 'Hand position (red dot)', 'Handposition (roter Punkt)')}
+                      >
+                        <span className="w-2 h-2 rounded-full bg-red-400" />
+                        <span>{trackedPose.active ? `${Math.round(trackedPose.hands.y)}%` : '—'}</span>
+                      </div>
+                    </>
+                  )}
+
+                  {!isRunning && elapsedMs === 0 && (
+                    <div className="px-2.5 py-0.5 rounded-lg bg-black text-white font-mono font-bold text-xs border border-white/20">
+                      00.000s
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* ACTIVE CAMERA HUD VIEWPORT – Supports Fullscreen between TopBar & BottomTabBar + Touch Gestures */}
+            <div
+              ref={viewportRef}
+              onClick={handleViewfinderClick}
+              onTouchStart={handleViewportTouchStart}
+              onTouchMove={handleViewportTouchMove}
+              onTouchEnd={handleViewportTouchEnd}
+              onTouchCancel={handleViewportTouchCancel}
+              className={`relative bg-black overflow-hidden flex items-center justify-center select-none transition-all duration-300 group cursor-pointer ${
+                isCameraExpanded
+                  ? 'flex-1 min-h-0 w-full rounded-none border-0 touch-none'
+                  : cameraFit === 'contain'
+                  ? `w-full h-[68vh] min-h-[520px] max-h-[820px] rounded-3xl border-2 border-slate-800 shadow-2xl hover:ring-2 hover:ring-red-500/40 ${
+                      draggingLine ? 'touch-none' : 'touch-pan-y'
+                    }`
+                  : `w-full aspect-[4/3] sm:aspect-video rounded-3xl border-2 border-slate-800 shadow-2xl hover:ring-2 hover:ring-red-500/40 ${
+                      draggingLine ? 'touch-none' : 'touch-pan-y'
+                    }`
+              }`}
+            >
+              <video
+                ref={setVideoElement}
+                onLoadedMetadata={recomputeVideoBox}
+                onResize={recomputeVideoBox}
+                playsInline
+                muted
+                autoPlay
+                className={`w-full h-full transition-all duration-200 ${
+                  cameraFit === 'contain' ? 'object-contain bg-black' : 'object-cover'
+                }`}
+              />
+              <canvas ref={canvasRef} className="hidden" />
+
+              {/* Live Swipe Direction Preview Badge */}
+              {swipePreview && (
+                <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-40">
+                  <div
+                    className={`px-4 py-2.5 rounded-2xl text-sm font-black shadow-2xl border backdrop-blur-md flex items-center gap-2 ${
+                      swipePreview === 'save'
+                        ? 'bg-emerald-600/95 text-white border-emerald-300'
+                        : swipePreview === 'delete'
+                        ? 'bg-red-600/95 text-white border-red-300'
+                        : swipePreview === 'restart'
+                        ? 'bg-amber-500/95 text-slate-950 border-amber-200'
+                        : swipePreview === 'need_two_fingers'
+                        ? 'bg-slate-900/95 text-amber-300 border-amber-500/60'
+                        : 'bg-slate-900/95 text-white border-white/30'
                     }`}
                   >
-                    {poseEngineState === 'mediapipe'
-                      ? '🧠 AI Kostra'
-                      : poseEngineState === 'loading'
-                      ? '⏳ Načítám AI...'
-                      : 'Záložní detekce'}
-                  </span>
-                )}
-
-                {isFalseStart && (
-                  <div className="px-2.5 py-1 bg-red-600 text-white font-black text-xs uppercase rounded-full shadow-sm animate-bounce">
-                    ULILÝ START!
+                    {swipePreview === 'save' && (
+                      <>
+                        <ArrowLeft className="w-4 h-4" />
+                        <span>{pickLang(lang, 'Uložit pokus', 'Save run', 'Versuch speichern')}</span>
+                      </>
+                    )}
+                    {swipePreview === 'delete' && (
+                      <>
+                        <ArrowRight className="w-4 h-4" />
+                        <span>{pickLang(lang, 'Smazat pokus (2 prsty)', 'Delete run (2 fingers)', 'Löschen (2 Finger)')}</span>
+                      </>
+                    )}
+                    {swipePreview === 'need_two_fingers' && (
+                      <>
+                        <ArrowRight className="w-4 h-4" />
+                        <span>{pickLang(lang, 'Pro smazání použijte 2 prsty!', 'Use 2 fingers to delete!', 'Zum Löschen 2 Finger nutzen!')}</span>
+                      </>
+                    )}
+                    {swipePreview === 'restart' && (
+                      <>
+                        <ArrowUp className="w-4 h-4" />
+                        <span>{pickLang(lang, 'Restart časomíry', 'Restart timer', 'Timer neu starten')}</span>
+                      </>
+                    )}
+                    {swipePreview === 'exit' && (
+                      <>
+                        <ArrowDown className="w-4 h-4" />
+                        <span>
+                          {isCameraExpanded
+                            ? pickLang(lang, 'Zmenšit kameru', 'Exit fullscreen', 'Vollbild verlassen')
+                            : pickLang(lang, 'Ukončit režim kamery', 'Exit camera mode', 'Kameramodus beenden')}
+                        </span>
+                      </>
+                    )}
                   </div>
-                )}
+                </div>
+              )}
 
-                <span className="text-slate-400 text-[11px] font-medium hidden sm:inline">
-                  {categoryName} ({routeDef.heightMeters}m)
-                </span>
-              </div>
-
-              {/* Real-time AI Kamera Limb Coordinates */}
-              <div className="flex items-center gap-1.5 text-[11px] font-mono">
-                {isAiCameraMode && (
-                  <>
-                    <div
-                      className={`px-2 py-0.5 rounded-lg border flex items-center gap-1 ${
-                        trackedPose.active
-                          ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
-                          : 'bg-slate-950 border-slate-800 text-slate-500'
-                      }`}
-                      title="Pozice nohy (zelená tečka)"
-                    >
-                      <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                      <span>{trackedPose.active ? `${Math.round(trackedPose.foot.y)}%` : '—'}</span>
-                    </div>
-                    <div
-                      className={`px-2 py-0.5 rounded-lg border flex items-center gap-1 ${
-                        trackedPose.active
-                          ? 'bg-blue-950/60 border-blue-500/50 text-blue-300'
-                          : 'bg-slate-950 border-slate-800 text-slate-500'
-                      }`}
-                      title="Pozice těla (modrá tečka)"
-                    >
-                      <span className="w-2 h-2 rounded-full bg-blue-400" />
-                      <span>{trackedPose.active ? `${Math.round(trackedPose.body.y)}%` : '—'}</span>
-                    </div>
-                    <div
-                      className={`px-2 py-0.5 rounded-lg border flex items-center gap-1 ${
-                        trackedPose.active
-                          ? 'bg-red-950/60 border-red-500/50 text-red-300'
-                          : 'bg-slate-950 border-slate-800 text-slate-500'
-                      }`}
-                      title="Pozice rukou (červená tečka)"
-                    >
-                      <span className="w-2 h-2 rounded-full bg-red-400" />
-                      <span>{trackedPose.active ? `${Math.round(trackedPose.hands.y)}%` : '—'}</span>
-                    </div>
-                  </>
-                )}
-
-                {!isRunning && elapsedMs === 0 && (
-                  <div className="px-2.5 py-0.5 rounded-lg bg-black text-white font-mono font-bold text-xs border border-white/20">
-                    00.000s
+              {/* Gesture Action Toast Feedback */}
+              {gestureToast && !swipePreview && (
+                <div className="absolute top-12 left-3 right-3 flex justify-center pointer-events-none z-40">
+                  <div className="px-3.5 py-1.5 rounded-full bg-slate-950/90 text-white text-xs font-bold border border-white/25 shadow-xl backdrop-blur-md">
+                    {gestureToast}
                   </div>
-                )}
-              </div>
-            </div>
-          )}
+                </div>
+              )}
 
-          {/* ACTIVE CAMERA HUD VIEWPORT – Supports Fullscreen between TopBar & BottomTabBar + Touch Gestures */}
-          <div
-            ref={viewportRef}
-            onClick={handleViewfinderClick}
-            onTouchStart={handleViewportTouchStart}
-            onTouchMove={handleViewportTouchMove}
-            onTouchEnd={handleViewportTouchEnd}
-            onTouchCancel={handleViewportTouchCancel}
-            className={`relative bg-black overflow-hidden flex items-center justify-center select-none transition-all duration-300 group cursor-pointer ${
-              isCameraExpanded
-                ? 'flex-1 min-h-0 w-full rounded-none border-0 touch-none'
-                : cameraFit === 'contain'
-                ? `w-full h-[68vh] min-h-[520px] max-h-[820px] rounded-3xl border-2 border-slate-800 shadow-2xl hover:ring-2 hover:ring-red-500/40 ${
-                    draggingLine ? 'touch-none' : 'touch-pan-y'
-                  }`
-                : `w-full aspect-[4/3] sm:aspect-video rounded-3xl border-2 border-slate-800 shadow-2xl hover:ring-2 hover:ring-red-500/40 ${
-                    draggingLine ? 'touch-none' : 'touch-pan-y'
-                  }`
-            }`}
-          >
-            <video
-              ref={setVideoElement}
-              onLoadedMetadata={recomputeVideoBox}
-              onResize={recomputeVideoBox}
-              playsInline
-              muted
-              autoPlay
-              className={`w-full h-full transition-all duration-200 ${
-                cameraFit === 'contain' ? 'object-contain bg-black' : 'object-cover'
-              }`}
-            />
-            <canvas ref={canvasRef} className="hidden" />
-
-            {/* Live Swipe Direction Preview Badge */}
-            {swipePreview && (
-              <div className="absolute inset-0 flex items-center justify-center pointer-events-none z-40">
+              {/* Fullscreen Solo or Segment Headphone Coach Pill */}
+              {isCameraExpanded && (isSoloEnabled || (isSegmentTraining && activeSegment.headphoneStart)) && (
                 <div
-                  className={`px-4 py-2.5 rounded-2xl text-sm font-black shadow-2xl border backdrop-blur-md flex items-center gap-2 ${
-                    swipePreview === 'save'
-                      ? 'bg-emerald-600/95 text-white border-emerald-300'
-                      : swipePreview === 'delete'
-                      ? 'bg-red-600/95 text-white border-red-300'
-                      : swipePreview === 'restart'
-                      ? 'bg-amber-500/95 text-slate-950 border-amber-200'
-                      : swipePreview === 'need_two_fingers'
-                      ? 'bg-slate-900/95 text-amber-300 border-amber-500/60'
-                      : 'bg-slate-900/95 text-white border-white/30'
-                  }`}
+                  data-no-gesture="true"
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute top-12 left-3 z-30 flex items-center gap-1.5"
                 >
-                  {swipePreview === 'save' && (
-                    <>
-                      <ArrowLeft className="w-4 h-4" />
-                      <span>Uložit pokus</span>
-                    </>
-                  )}
-                  {swipePreview === 'delete' && (
-                    <>
-                      <ArrowRight className="w-4 h-4" />
-                      <span>Smazat pokus (2 prsty)</span>
-                    </>
-                  )}
-                  {swipePreview === 'need_two_fingers' && (
-                    <>
-                      <ArrowRight className="w-4 h-4" />
-                      <span>Pro smazání použijte 2 prsty!</span>
-                    </>
-                  )}
-                  {swipePreview === 'restart' && (
-                    <>
-                      <ArrowUp className="w-4 h-4" />
-                      <span>Restart časomíry</span>
-                    </>
-                  )}
-                  {swipePreview === 'exit' && (
-                    <>
-                      <ArrowDown className="w-4 h-4" />
-                      <span>{isCameraExpanded ? 'Zmenšit kameru' : 'Ukončit režim kamery'}</span>
-                    </>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Gesture Action Toast Feedback */}
-            {gestureToast && !swipePreview && (
-              <div className="absolute top-12 left-3 right-3 flex justify-center pointer-events-none z-40">
-                <div className="px-3.5 py-1.5 rounded-full bg-slate-950/90 text-white text-xs font-bold border border-white/25 shadow-xl backdrop-blur-md">
-                  {gestureToast}
-                </div>
-              </div>
-            )}
-
-            {/* Quick Tap Action Floating Badge at Top (hidden during fullscreen expanded mode and line calibration) */}
-            {!isCameraExpanded && !(isAiCameraMode && (isCalibrating || editingLine)) && (
-              <div className="absolute top-3 left-3 right-3 flex items-center justify-center pointer-events-none z-20">
-                <div className="px-3 py-1 rounded-full bg-slate-950/80 text-white/90 text-[11px] font-bold border border-white/20 shadow-md backdrop-blur-sm flex items-center gap-1.5">
-                  <Play className="w-3 h-3 fill-current text-red-500" />
-                  <span>
-                    👆 Klepněte pro{' '}
-                    <strong className="text-white">
-                      {isRunning
-                        ? 'DOHMAT (STOP)'
-                        : countdownState === 'armed' ||
-                          countdownState === 'marks' ||
-                          countdownState === 'ready' ||
-                          countdownState === 'beeps'
-                        ? 'ZRUŠENÍ STARTU'
-                        : isAiCameraMode && ifscStartWithCamera
-                        ? 'IFSC START + AI'
-                        : 'START ČASOMÍRY'}
-                    </strong>
-                  </span>
-                </div>
-              </div>
-            )}
-
-            {/* Calibration Live Toast inside Viewfinder (no scrolling to read confirmation) */}
-            {calibrationSavedToast && !swipePreview && (
-              <div className="absolute top-3 left-3 right-3 flex justify-center pointer-events-none z-40">
-                <div className="px-3 py-1.5 rounded-full bg-emerald-950/90 text-emerald-200 text-[11px] font-bold border border-emerald-400/50 shadow-xl backdrop-blur-md">
-                  {calibrationSavedToast}
-                </div>
-              </div>
-            )}
-
-            {/* Floating Expand/Collapse Button right inside Viewfinder for easy 1-tap reach on phone */}
-            {!isCameraExpanded && !isCalibrating && !editingLine && (
-              <button
-                type="button"
-                data-no-gesture="true"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setIsCameraExpanded(true);
-                }}
-                className="absolute bottom-3 right-3 z-30 px-2.5 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-900 text-white text-[11px] font-bold border border-white/20 shadow-lg backdrop-blur-sm flex items-center gap-1.5 transition-all active:scale-95"
-                title="Roztáhnout kameru přes celý displej"
-              >
-                <Expand className="w-3.5 h-3.5 text-emerald-400" />
-                <span>Celý displej</span>
-              </button>
-            )}
-
-            {/* Picking Climber Prompt Toast */}
-            {isAiCameraMode && isPickingClimber && (
-              <div className="absolute top-3 left-3 right-3 flex justify-center pointer-events-none z-40">
-                <div className="px-3.5 py-1.5 rounded-full bg-amber-500 text-slate-950 text-xs font-black shadow-xl animate-pulse">
-                  👆 Klepněte přímo na lezce, kterého chcete zafixovat
-                </div>
-              </div>
-            )}
-
-            {/* Fullscreen Floating Background Export Status Pill */}
-            {isCameraExpanded && (bgExportUi.pendingCount > 0 || bgExportUi.finishedToast || bgExportUi.readyShareJob) && (
-              <div
-                data-no-gesture="true"
-                onClick={(e) => e.stopPropagation()}
-                className="absolute top-3 left-3 right-3 z-40 flex justify-center pointer-events-auto"
-              >
-                {bgExportUi.pendingCount > 0 ? (
-                  <div className="px-3 py-1.5 rounded-full bg-slate-950/90 border border-amber-400/50 text-amber-200 text-[11px] font-bold shadow-xl backdrop-blur-md flex items-center gap-1.5">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <div className="px-2.5 py-1 rounded-full bg-slate-950/85 border border-red-400/50 text-white text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg">
+                    <Headphones className="w-3.5 h-3.5 text-red-400" />
                     <span>
-                      Ukládám na pozadí ({bgExportUi.pendingCount}): {bgExportUi.activeLabel}
+                      {soloPrepRemainingSec > 0
+                        ? `${pickLang(lang, 'Nástup', 'Walk-up', 'Anlauf')} ${soloPrepRemainingSec}s`
+                        : soloRestRemainingSec > 0
+                        ? `${pickLang(lang, 'Pauza', 'Rest', 'Pause')} ${Math.floor(soloRestRemainingSec / 60)}:${String(soloRestRemainingSec % 60).padStart(2, '0')}`
+                        : isSoloEnabled
+                        ? pickLang(lang, 'Sólo kouč', 'Solo Coach', 'Solo-Coach')
+                        : `🎧 ${activeSegment.label}`}
                     </span>
                   </div>
-                ) : bgExportUi.readyShareJob ? (
-                  <div className="px-3 py-1.5 rounded-2xl bg-slate-950/95 border border-blue-400/60 text-white text-[11px] font-bold shadow-xl backdrop-blur-md flex flex-wrap items-center gap-2">
-                    <span className="text-blue-200">☁️ Připraveno pro Disk</span>
-                    <button
-                      type="button"
-                      onClick={() => void handleTriggerReadyShare()}
-                      className="px-2 py-0.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold"
-                    >
-                      Odeslat
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleDownloadReadyShare}
-                      className="px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold"
-                    >
-                      Stáhnout
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setBgExportUi((prev) => ({ ...prev, readyShareJob: null }))}
-                      className="text-slate-400 hover:text-white"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ) : (
-                  <div className="px-3 py-1.5 rounded-full bg-emerald-950/90 border border-emerald-400/50 text-emerald-200 text-[11px] font-bold shadow-xl backdrop-blur-md">
-                    {bgExportUi.finishedToast}
-                  </div>
-                )}
-              </div>
-            )}
+                </div>
+              )}
 
-            {/* Floating Lock/Unlock & 1-Tap Climber Switcher inside Fullscreen Camera */}
-            {isCameraExpanded && !isCalibrating && !editingLine && !finishedRun && (
-              <div
-                data-no-gesture="true"
-                onClick={(e) => e.stopPropagation()}
-                className="absolute bottom-3 left-3 z-30 flex flex-wrap items-center gap-1.5"
-              >
-                {showClimberSwitcher && (
-                  <div className="absolute bottom-full mb-2 left-0 w-64 p-2 rounded-2xl bg-slate-950/95 border border-white/20 backdrop-blur-md shadow-2xl space-y-1.5">
-                    <div className="text-[10px] font-bold text-slate-400 uppercase px-1">Přepnout lezce</div>
-                    <div className="max-h-40 overflow-y-auto space-y-1">
-                      {climberProfiles.map((p) => (
-                        <button
-                          key={p.id}
-                          type="button"
-                          onClick={() => handleSwitchClimber(p.id)}
-                          className={`w-full px-2.5 py-1.5 rounded-xl text-left text-xs font-bold flex items-center justify-between ${
-                            p.id === profile.id
-                              ? 'bg-red-600 text-white'
-                              : 'bg-slate-900 hover:bg-slate-800 text-slate-200'
-                          }`}
-                        >
-                          <span className="truncate">
-                            {p.flagEmoji || '🧗'} {p.name}
-                          </span>
-                          {p.id === profile.id && <Check className="w-3.5 h-3.5 shrink-0" />}
-                        </button>
-                      ))}
-                    </div>
+              {/* Quick Tap Action Floating Badge at Top (hidden during fullscreen expanded mode and line calibration) */}
+              {!isCameraExpanded && !(isAiCameraMode && (isCalibrating || editingLine)) && (
+                <div className="absolute top-3 left-3 right-3 flex items-center justify-center pointer-events-none z-20">
+                  <div className="px-3 py-1 rounded-full bg-slate-950/80 text-white/90 text-[11px] font-bold border border-white/20 shadow-md backdrop-blur-sm flex items-center gap-1.5">
+                    <Play className="w-3 h-3 fill-current text-red-500" />
+                    <span>
+                      👆 {pickLang(lang, 'Klepněte pro', 'Tap to', 'Tippen für')}{' '}
+                      <strong className="text-white">
+                        {isRunning
+                          ? pickLang(lang, 'DOHMAT (STOP)', 'FINISH (STOP)', 'ZIEL (STOPP)')
+                          : countdownState === 'armed' ||
+                            countdownState === 'marks' ||
+                            countdownState === 'ready' ||
+                            countdownState === 'beeps'
+                          ? pickLang(lang, 'ZRUŠENÍ STARTU', 'CANCEL START', 'START ABBRECHEN')
+                          : isAiCameraMode && ifscStartWithCamera
+                          ? 'IFSC START + AI'
+                          : pickLang(lang, 'START ČASOMÍRY', 'START TIMER', 'TIMER STARTEN')}
+                      </strong>
+                    </span>
                   </div>
-                )}
+                </div>
+              )}
 
+              {/* Calibration Live Toast inside Viewfinder (no scrolling to read confirmation) */}
+              {calibrationSavedToast && !swipePreview && (
+                <div className="absolute top-3 left-3 right-3 flex justify-center pointer-events-none z-40">
+                  <div className="px-3 py-1.5 rounded-full bg-emerald-950/90 text-emerald-200 text-[11px] font-bold border border-emerald-400/50 shadow-xl backdrop-blur-md">
+                    {calibrationSavedToast}
+                  </div>
+                </div>
+              )}
+
+              {/* Floating Expand/Collapse Button right inside Viewfinder for easy 1-tap reach on phone */}
+              {!isCameraExpanded && !isCalibrating && !editingLine && (
                 <button
                   type="button"
-                  disabled={isRunning}
-                  onClick={() => {
-                    setClimberProfiles(getAllProfiles());
-                    setShowClimberSwitcher((prev) => !prev);
+                  data-no-gesture="true"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setIsCameraExpanded(true);
                   }}
-                  className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold border border-white/20 bg-slate-950/85 hover:bg-slate-900 text-white shadow-lg backdrop-blur-sm flex items-center gap-1.5 transition-all active:scale-95 disabled:opacity-50"
-                  title="Rychle přepnout lezce pro další pokus"
+                  className="absolute bottom-3 right-3 z-30 px-2.5 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-900 text-white text-[11px] font-bold border border-white/20 shadow-lg backdrop-blur-sm flex items-center gap-1.5 transition-all active:scale-95"
+                  title={pickLang(lang, 'Roztáhnout kameru přes celý displej', 'Expand camera fullscreen', 'Kamera im Vollbild')}
                 >
-                  <span>{profile.flagEmoji || '🧗'}</span>
-                  <span className="max-w-[90px] truncate">{profile.name}</span>
-                  <ChevronDown className="w-3 h-3 text-slate-400" />
+                  <Expand className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>{pickLang(lang, 'Celý displej', 'Fullscreen', 'Vollbild')}</span>
                 </button>
+              )}
 
-                {isAiCameraMode && (
+              {/* Picking Climber Prompt Toast */}
+              {isAiCameraMode && isPickingClimber && (
+                <div className="absolute top-3 left-3 right-3 flex justify-center pointer-events-none z-40">
+                  <div className="px-3.5 py-1.5 rounded-full bg-amber-500 text-slate-950 text-xs font-black shadow-xl animate-pulse">
+                    👆 {pickLang(lang, 'Klepněte přímo na lezce, kterého chcete zafixovat', 'Tap directly on the climber to lock tracking', 'Direkt auf den Kletterer tippen zum Fixieren')}
+                  </div>
+                </div>
+              )}
+
+              {/* Fullscreen Floating Background Export & Save to Phone Status Pill */}
+              {isCameraExpanded &&
+                (bgExportUi.pendingCount > 0 ||
+                  bgExportUi.readyDownloads.length > 0 ||
+                  bgExportUi.readyShareJob ||
+                  bgExportUi.finishedToast) && (
+                  <div
+                    data-no-gesture="true"
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute top-3 left-3 right-3 z-40 flex flex-col items-center gap-1.5 pointer-events-auto"
+                  >
+                    {bgExportUi.pendingCount > 0 && (
+                      <div className="px-3 py-1.5 rounded-full bg-slate-950/90 border border-amber-400/50 text-amber-200 text-[11px] font-bold shadow-xl backdrop-blur-md flex items-center gap-1.5">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>
+                          {pickLang(lang, 'Zpracovávám v telefonu', 'Processing on device', 'Verarbeite auf Gerät')} ({bgExportUi.pendingCount}): {bgExportUi.activeLabel}
+                        </span>
+                      </div>
+                    )}
+
+                    {bgExportUi.readyDownloads.length > 0 && (
+                      <div className="px-3 py-1.5 rounded-2xl bg-slate-950/95 border border-emerald-400/60 text-white text-[11px] font-bold shadow-xl backdrop-blur-md flex flex-wrap items-center gap-2">
+                        <span className="text-emerald-300">
+                          📱 {pickLang(lang, 'Video připraveno', 'Video ready', 'Video bereit')} ({bgExportUi.readyDownloads.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleSaveAllReadyDownloads}
+                          className="px-2.5 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1"
+                        >
+                          <Download className="w-3 h-3" />
+                          <span>
+                            {bgExportUi.readyDownloads.length > 1
+                              ? `${pickLang(lang, 'Uložit vše', 'Save all', 'Alle speichern')} (${bgExportUi.readyDownloads.length})`
+                              : pickLang(lang, 'Uložit do telefonu', 'Save to device', 'Auf Gerät speichern')}
+                          </span>
+                        </button>
+                        {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                          <button
+                            type="button"
+                            onClick={() => void handleShareReadyDownloads()}
+                            className="px-2 py-0.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold flex items-center gap-1"
+                          >
+                            <Share2 className="w-3 h-3" />
+                            <span>{pickLang(lang, 'Do Galerie', 'To Gallery', 'In Galerie')}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setBgExportUi((prev) => ({ ...prev, readyDownloads: [] }))}
+                          className="text-slate-400 hover:text-white"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+
+                    {bgExportUi.readyShareJob && (
+                      <div className="px-3 py-1.5 rounded-2xl bg-slate-950/95 border border-blue-400/60 text-white text-[11px] font-bold shadow-xl backdrop-blur-md flex flex-wrap items-center gap-2">
+                        <span className="text-blue-200">☁️ {pickLang(lang, 'Připraveno pro Disk', 'Ready for Drive', 'Bereit für Drive')}</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleTriggerReadyShare()}
+                          className="px-2 py-0.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold"
+                        >
+                          {pickLang(lang, 'Odeslat', 'Send', 'Senden')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleDownloadReadyShare}
+                          className="px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold"
+                        >
+                          {pickLang(lang, 'Do telefonu', 'To device', 'Auf Gerät')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setBgExportUi((prev) => ({ ...prev, readyShareJob: null }))}
+                          className="text-slate-400 hover:text-white"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+
+                    {bgExportUi.finishedToast && (
+                      <div className="px-3 py-1.5 rounded-full bg-emerald-950/90 border border-emerald-400/50 text-emerald-200 text-[11px] font-bold shadow-xl backdrop-blur-md">
+                        {bgExportUi.finishedToast}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+              {/* Floating Lock/Unlock & 1-Tap Climber Switcher inside Fullscreen Camera */}
+              {isCameraExpanded && !isCalibrating && !editingLine && !finishedRun && (
+                <div
+                  data-no-gesture="true"
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute bottom-3 left-3 z-30 flex flex-wrap items-center gap-1.5"
+                >
+                  {showClimberSwitcher && (
+                    <div className="absolute bottom-full mb-2 left-0 w-64 p-2 rounded-2xl bg-slate-950/95 border border-white/20 backdrop-blur-md shadow-2xl space-y-1.5">
+                      <div className="text-[10px] font-bold text-slate-400 uppercase px-1">
+                        {pickLang(lang, 'Přepnout lezce', 'Switch climber', 'Kletterer wechseln')}
+                      </div>
+                      <div className="max-h-40 overflow-y-auto space-y-1">
+                        {climberProfiles.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => handleSwitchClimber(p.id)}
+                            className={`w-full px-2.5 py-1.5 rounded-xl text-left text-xs font-bold flex items-center justify-between ${
+                              p.id === profile.id
+                                ? 'bg-red-600 text-white'
+                                : 'bg-slate-900 hover:bg-slate-800 text-slate-200'
+                            }`}
+                          >
+                            <span className="truncate">
+                              {p.flagEmoji || '🧗'} {p.name}
+                            </span>
+                            {p.id === profile.id && <Check className="w-3.5 h-3.5 shrink-0" />}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   <button
                     type="button"
+                    disabled={isRunning}
                     onClick={() => {
-                      if (lockedClimber) {
-                        unlockClimber();
-                      } else {
-                        setIsPickingClimber((prev) => !prev);
-                      }
+                      setClimberProfiles(getAllProfiles());
+                      setShowClimberSwitcher((prev) => !prev);
                     }}
-                    className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border shadow-lg backdrop-blur-sm flex items-center gap-1.5 transition-all active:scale-95 ${
-                      lockedClimber
-                        ? 'bg-emerald-950/85 text-emerald-200 border-emerald-400/60'
-                        : isPickingClimber
-                        ? 'bg-amber-500 text-slate-950 border-amber-200 animate-pulse'
-                        : 'bg-slate-950/85 hover:bg-slate-900 text-white border-white/20'
-                    }`}
-                    title="Klepněte na osobu v obraze pro zafixování sledování"
+                    className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold border border-white/20 bg-slate-950/85 hover:bg-slate-900 text-white shadow-lg backdrop-blur-sm flex items-center gap-1.5 transition-all active:scale-95 disabled:opacity-50"
+                    title={pickLang(lang, 'Rychle přepnout lezce pro další pokus', 'Switch climber for next run', 'Kletterer schnell wechseln')}
                   >
-                    {lockedClimber ? (
-                      <Lock className="w-3.5 h-3.5 text-emerald-400" />
-                    ) : (
-                      <Unlock className="w-3.5 h-3.5" />
-                    )}
-                    <span>
-                      {lockedClimber
-                        ? 'Zafixováno · Odemknout'
-                        : isPickingClimber
-                        ? 'Klepni na osobu...'
-                        : 'Zafixovat osobu'}
-                    </span>
+                    <span>{profile.flagEmoji || '🧗'}</span>
+                    <span className="max-w-[90px] truncate">{profile.name}</span>
+                    <ChevronDown className="w-3 h-3 text-slate-400" />
                   </button>
-                )}
-              </div>
-            )}
+
+                  {isAiCameraMode && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (lockedClimber) {
+                          unlockClimber();
+                        } else {
+                          setIsPickingClimber((prev) => !prev);
+                        }
+                      }}
+                      className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border shadow-lg backdrop-blur-sm flex items-center gap-1.5 transition-all active:scale-95 ${
+                        lockedClimber
+                          ? 'bg-emerald-950/85 text-emerald-200 border-emerald-400/60'
+                          : isPickingClimber
+                          ? 'bg-amber-500 text-slate-950 border-amber-200 animate-pulse'
+                          : 'bg-slate-950/85 hover:bg-slate-900 text-white border-white/20'
+                      }`}
+                      title={pickLang(lang, 'Klepněte na osobu v obraze pro zafixování sledování', 'Tap a person in frame to lock tracking', 'Person im Bild zum Fixieren antippen')}
+                    >
+                      {lockedClimber ? (
+                        <Lock className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <Unlock className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {lockedClimber
+                          ? pickLang(lang, 'Zafixováno · Odemknout', 'Locked · Unlock', 'Fixiert · Lösen')
+                          : isPickingClimber
+                          ? pickLang(lang, 'Klepni na osobu...', 'Tap person...', 'Person antippen...')
+                          : pickLang(lang, 'Zafixovat osobu', 'Lock person', 'Person fixieren')}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
 
             {/* AI Kamera Overlay ONLY: Aligned 1:1 with rendered video pixels */}
             {isAiCameraMode && (showGuides || isCalibrating) && (
@@ -4823,7 +6560,11 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                         }`}
                       >
                         <span className="w-2 h-2 rounded-full bg-red-500" />
-                        <span>CÍL – Ruka ({routeDef.heightMeters}m)</span>
+                        <span>
+                          {isSegmentTraining
+                            ? `${pickLang(lang, 'CÍL ÚSEKU – Ruka', 'SEGMENT FINISH – Hand', 'ABSCHNITT-ZIEL – Hand')} (${activeSegment.label})`
+                            : `${pickLang(lang, 'CÍL – Ruka', 'FINISH – Hand', 'ZIEL – Hand')} (${routeDef.heightMeters}m)`}
+                        </span>
                         {(isCalibrating || editingLine === 'hand') && <span className="text-red-300 font-black">↕</span>}
                       </span>
                       <span className="px-1.5 py-0.5 rounded bg-black/85 text-red-300 font-mono text-[9px] border border-red-500/50">
@@ -4847,7 +6588,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                           type="button"
                           onClick={() => updateCalibration('finishY', -1)}
                           className="w-8 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 active:scale-95 text-white font-black text-sm flex items-center justify-center"
-                          title="Posunout výš (-1%)"
+                          title={pickLang(lang, 'Posunout výš (-1%)', 'Move higher (-1%)', 'Höher schieben (-1%)')}
                         >
                           −
                         </button>
@@ -4858,7 +6599,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                           type="button"
                           onClick={() => updateCalibration('finishY', 1)}
                           className="w-8 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 active:scale-95 text-white font-black text-sm flex items-center justify-center"
-                          title="Posunout níž (+1%)"
+                          title={pickLang(lang, 'Posunout níž (+1%)', 'Move lower (+1%)', 'Tiefer schieben (+1%)')}
                         >
                           +
                         </button>
@@ -4870,7 +6611,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                             setIsCalibrating(false);
                           }}
                           className="ml-1 px-2.5 h-7 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white text-[11px] font-bold flex items-center gap-1"
-                          title="Uložit a zavřít"
+                          title={pickLang(lang, 'Uložit a zavřít', 'Save & close', 'Speichern & schließen')}
                         >
                           <Check className="w-3.5 h-3.5" />
                         </button>
@@ -4879,227 +6620,67 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   </div>
                 </div>
 
-                {/* 🟣 SPLIT 2 LINE (10m / 6.6m): Red Hands Dot - Hold ~0.3s to calibrate & drag */}
-                <div
-                  data-calibration-line="true"
-                  style={{ top: `${split2ZoneY}%` }}
-                  onContextMenu={(e) => {
-                    if (isAiCameraMode && showGuides && !isRunning) e.preventDefault();
-                  }}
-                  onPointerDown={(e) => handleLinePointerDown('split2', e)}
-                  onPointerMove={(e) => handleLinePointerMove('split2', e)}
-                  onPointerUp={(e) => handleLinePointerUp('split2', e)}
-                  onPointerCancel={(e) => handleLinePointerUp('split2', e)}
-                  onClick={(e) => {
-                    if (editingLine === 'split2' || isCalibrating || justDraggedRef.current) {
-                      e.stopPropagation();
-                    } else if (editingLine) {
-                      e.stopPropagation();
-                      setEditingLine('split2');
-                    }
-                  }}
-                  className={`absolute left-2 right-2 -translate-y-1/2 py-4 flex items-center ${
-                    !isRunning
-                      ? editingLine === 'split2' || isCalibrating
-                        ? 'pointer-events-auto cursor-ns-resize touch-none z-20'
-                        : 'pointer-events-auto cursor-grab touch-pan-y'
-                      : 'pointer-events-none'
-                  }`}
-                >
+                {/* 🟣 AUTO SPLIT 2 LINE (10m ONLY on full 15m wall) — Automatically calculated, no manual calibration */}
+                {hasSplit2Gate && (
                   <div
-                    className={`w-full border-t-2 relative transition-shadow ${
-                      draggingLine === 'split2' || editingLine === 'split2'
-                        ? 'border-violet-200 shadow-[0_0_20px_rgba(167,139,250,1)]'
-                        : lastLineTrigger === 'split2' || split2Time !== null
-                        ? 'border-violet-300 shadow-[0_0_16px_rgba(167,139,250,0.95)]'
-                        : isCalibrating
-                        ? 'border-violet-400'
-                        : 'border-dashed border-violet-400/90'
-                    }`}
+                    style={{ top: `${split2ZoneY}%` }}
+                    className="absolute left-2 right-2 -translate-y-1/2 pointer-events-none"
                   >
-                    <div className="flex items-center justify-between -translate-y-1/2 px-1">
-                      <span
-                        className={`px-2 py-0.5 rounded-full bg-violet-950/90 border text-violet-100 text-[10px] font-bold shadow-md flex items-center gap-1.5 transition-transform ${
-                          draggingLine === 'split2' || editingLine === 'split2'
-                            ? 'border-white scale-105 ring-2 ring-violet-400'
-                            : isCalibrating
-                            ? 'border-violet-400 ring-1 ring-violet-400/50'
-                            : 'border-violet-500/60'
-                        }`}
-                      >
-                        <span className="w-2 h-2 rounded-full bg-violet-400" />
-                        <span>
-                          2. MEZIČAS – Ruka ({isYouthCategory ? '6.6m' : '10m'})
-                          {split2Time !== null ? ` · ${split2Time.toFixed(2)}s` : ''}
+                    <div
+                      className={`w-full border-t relative ${
+                        lastLineTrigger === 'split2' || split2Time !== null
+                          ? 'border-violet-300 shadow-[0_0_16px_rgba(167,139,250,0.95)]'
+                          : 'border-dashed border-violet-400/70'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between -translate-y-1/2 px-1">
+                        <span className="px-2 py-0.5 rounded-full bg-violet-950/80 border border-violet-500/40 text-violet-100 text-[10px] font-bold flex items-center gap-1.5">
+                          <span className="w-1.5 h-1.5 rounded-full bg-violet-400" />
+                          <span>
+                            {pickLang(lang, '2. MEZIČAS – 10m (auto)', '2nd SPLIT – 10m (auto)', '2. ZWISCHENZEIT – 10m (auto)')}
+                            {split2Time !== null ? ` · ${split2Time.toFixed(2)}s` : ''}
+                          </span>
                         </span>
-                        {(isCalibrating || editingLine === 'split2') && (
-                          <span className="text-violet-300 font-black">↕</span>
-                        )}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded bg-black/85 text-violet-300 font-mono text-[9px] border border-violet-500/50">
-                        Y:{split2ZoneY}%
-                      </span>
-                    </div>
-
-                    {editingLine === 'split2' && !isRunning && (
-                      <div
-                        data-no-gesture="true"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onPointerMove={(e) => e.stopPropagation()}
-                        onPointerUp={(e) => e.stopPropagation()}
-                        onTouchStart={(e) => e.stopPropagation()}
-                        onClick={(e) => e.stopPropagation()}
-                        className={`absolute left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 px-2 py-1 rounded-xl bg-slate-950/95 border border-violet-400/70 shadow-2xl backdrop-blur-md whitespace-nowrap ${
-                          split2ZoneY < 24 ? 'top-full mt-2' : 'bottom-full mb-2'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => updateCalibration('split2Y', -1)}
-                          className="w-8 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 active:scale-95 text-white font-black text-sm flex items-center justify-center"
-                          title="Posunout výš (-1%)"
-                        >
-                          −
-                        </button>
-                        <span className="px-2 font-mono text-[11px] font-black text-violet-200 min-w-[44px] text-center">
-                          {split2ZoneY}%
+                        <span className="px-1.5 py-0.5 rounded bg-black/75 text-violet-300 font-mono text-[9px] border border-violet-500/35">
+                          Y:{split2ZoneY}%
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => updateCalibration('split2Y', 1)}
-                          className="w-8 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 active:scale-95 text-white font-black text-sm flex items-center justify-center"
-                          title="Posunout níž (+1%)"
-                        >
-                          +
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            saveCalibrationExplicit();
-                            setEditingLine(null);
-                            setIsCalibrating(false);
-                          }}
-                          className="ml-1 px-2.5 h-7 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white text-[11px] font-bold flex items-center gap-1"
-                          title="Uložit a zavřít"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                        </button>
                       </div>
-                    )}
+                    </div>
                   </div>
-                </div>
+                )}
 
-                {/* 🔵 SPLIT 1 LINE (5m / 3.3m): Red Hands Dot - Hold ~0.3s to calibrate & drag */}
-                <div
-                  data-calibration-line="true"
-                  style={{ top: `${split1ZoneY}%` }}
-                  onContextMenu={(e) => {
-                    if (isAiCameraMode && showGuides && !isRunning) e.preventDefault();
-                  }}
-                  onPointerDown={(e) => handleLinePointerDown('split1', e)}
-                  onPointerMove={(e) => handleLinePointerMove('split1', e)}
-                  onPointerUp={(e) => handleLinePointerUp('split1', e)}
-                  onPointerCancel={(e) => handleLinePointerUp('split1', e)}
-                  onClick={(e) => {
-                    if (editingLine === 'split1' || isCalibrating || justDraggedRef.current) {
-                      e.stopPropagation();
-                    } else if (editingLine) {
-                      e.stopPropagation();
-                      setEditingLine('split1');
-                    }
-                  }}
-                  className={`absolute left-2 right-2 -translate-y-1/2 py-4 flex items-center ${
-                    !isRunning
-                      ? editingLine === 'split1' || isCalibrating
-                        ? 'pointer-events-auto cursor-ns-resize touch-none z-20'
-                        : 'pointer-events-auto cursor-grab touch-pan-y'
-                      : 'pointer-events-none'
-                  }`}
-                >
+                {/* 🔵 AUTO SPLIT 1 LINE (5m — single split on 10m wall, 1st split on 15m wall) */}
+                {hasSplit1Gate && (
                   <div
-                    className={`w-full border-t-2 relative transition-shadow ${
-                      draggingLine === 'split1' || editingLine === 'split1'
-                        ? 'border-blue-200 shadow-[0_0_20px_rgba(96,165,250,1)]'
-                        : lastLineTrigger === 'split1' || split1Time !== null
-                        ? 'border-blue-300 shadow-[0_0_16px_rgba(96,165,250,0.95)]'
-                        : isCalibrating
-                        ? 'border-blue-400'
-                        : 'border-dashed border-blue-400/90'
-                    }`}
+                    style={{ top: `${split1ZoneY}%` }}
+                    className="absolute left-2 right-2 -translate-y-1/2 pointer-events-none"
                   >
-                    <div className="flex items-center justify-between -translate-y-1/2 px-1">
-                      <span
-                        className={`px-2 py-0.5 rounded-full bg-blue-950/90 border text-blue-100 text-[10px] font-bold shadow-md flex items-center gap-1.5 transition-transform ${
-                          draggingLine === 'split1' || editingLine === 'split1'
-                            ? 'border-white scale-105 ring-2 ring-blue-400'
-                            : isCalibrating
-                            ? 'border-blue-400 ring-1 ring-blue-400/50'
-                            : 'border-blue-500/60'
-                        }`}
-                      >
-                        <span className="w-2 h-2 rounded-full bg-blue-400" />
-                        <span>
-                          1. MEZIČAS – Ruka ({isYouthCategory ? '3.3m' : '5m'})
-                          {split1Time !== null ? ` · ${split1Time.toFixed(2)}s` : ''}
+                    <div
+                      className={`w-full border-t relative ${
+                        lastLineTrigger === 'split1' || split1Time !== null
+                          ? 'border-blue-300 shadow-[0_0_16px_rgba(96,165,250,0.95)]'
+                          : 'border-dashed border-blue-400/70'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between -translate-y-1/2 px-1">
+                        <span className="px-2 py-0.5 rounded-full bg-blue-950/80 border border-blue-500/40 text-blue-100 text-[10px] font-bold flex items-center gap-1.5">
+                          <span className="w-1.5 h-1.5 rounded-full bg-blue-400" />
+                          <span>
+                            {hasSplit2Gate
+                              ? pickLang(lang, '1. MEZIČAS – 5m (auto)', '1st SPLIT – 5m (auto)', '1. ZWISCHENZEIT – 5m (auto)')
+                              : pickLang(lang, 'MEZIČAS – 5m (auto)', 'SPLIT – 5m (auto)', 'ZWISCHENZEIT – 5m (auto)')}
+                            {split1Time !== null ? ` · ${split1Time.toFixed(2)}s` : ''}
+                          </span>
                         </span>
-                        {(isCalibrating || editingLine === 'split1') && (
-                          <span className="text-blue-300 font-black">↕</span>
-                        )}
-                      </span>
-                      <span className="px-1.5 py-0.5 rounded bg-black/85 text-blue-300 font-mono text-[9px] border border-blue-500/50">
-                        Y:{split1ZoneY}%
-                      </span>
-                    </div>
-
-                    {editingLine === 'split1' && !isRunning && (
-                      <div
-                        data-no-gesture="true"
-                        onPointerDown={(e) => e.stopPropagation()}
-                        onPointerMove={(e) => e.stopPropagation()}
-                        onPointerUp={(e) => e.stopPropagation()}
-                        onTouchStart={(e) => e.stopPropagation()}
-                        onClick={(e) => e.stopPropagation()}
-                        className={`absolute left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 px-2 py-1 rounded-xl bg-slate-950/95 border border-blue-400/70 shadow-2xl backdrop-blur-md whitespace-nowrap ${
-                          split1ZoneY < 24 ? 'top-full mt-2' : 'bottom-full mb-2'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => updateCalibration('split1Y', -1)}
-                          className="w-8 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 active:scale-95 text-white font-black text-sm flex items-center justify-center"
-                          title="Posunout výš (-1%)"
-                        >
-                          −
-                        </button>
-                        <span className="px-2 font-mono text-[11px] font-black text-blue-200 min-w-[44px] text-center">
-                          {split1ZoneY}%
+                        <span className="px-1.5 py-0.5 rounded bg-black/75 text-blue-300 font-mono text-[9px] border border-blue-500/35">
+                          Y:{split1ZoneY}%
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => updateCalibration('split1Y', 1)}
-                          className="w-8 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 active:scale-95 text-white font-black text-sm flex items-center justify-center"
-                          title="Posunout níž (+1%)"
-                        >
-                          +
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            saveCalibrationExplicit();
-                            setEditingLine(null);
-                            setIsCalibrating(false);
-                          }}
-                          className="ml-1 px-2.5 h-7 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white text-[11px] font-bold flex items-center gap-1"
-                          title="Uložit a zavřít"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                        </button>
                       </div>
-                    )}
+                    </div>
                   </div>
-                </div>
+                )}
 
-                {/* 🟢 BOTTOM LINE: Start (Green Foot Dot) - Hold ~0.3s to calibrate & drag */}
+                {/* 🟢 / 🔵 BOTTOM LINE: Start (Green Foot Dot OR Blue Hand Flying Start on upper segments) */}
                 <div
                   data-calibration-line="true"
                   style={{ top: `${startZoneY}%` }}
@@ -5129,26 +6710,40 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   <div
                     className={`w-full border-t-2 relative transition-shadow ${
                       draggingLine === 'foot' || editingLine === 'foot'
-                        ? 'border-emerald-200 shadow-[0_0_20px_rgba(52,211,153,1)]'
+                        ? isFlyingHandStart
+                          ? 'border-cyan-200 shadow-[0_0_20px_rgba(34,211,238,1)]'
+                          : 'border-emerald-200 shadow-[0_0_20px_rgba(52,211,153,1)]'
                         : lastLineTrigger === 'start'
                         ? 'border-emerald-300 shadow-[0_0_16px_rgba(52,211,153,0.95)]'
                         : isCalibrating
-                        ? 'border-emerald-400'
+                        ? isFlyingHandStart
+                          ? 'border-cyan-400'
+                          : 'border-emerald-400'
+                        : isFlyingHandStart
+                        ? 'border-dashed border-cyan-400/90'
                         : 'border-dashed border-emerald-400/90'
                     }`}
                   >
                     <div className="flex items-center justify-between -translate-y-1/2 px-1">
                       <span
-                        className={`px-2 py-0.5 rounded-full bg-emerald-950/90 border text-emerald-100 text-[10px] font-bold shadow-md flex items-center gap-1.5 transition-transform ${
+                        className={`px-2 py-0.5 rounded-full border text-[10px] font-bold shadow-md flex items-center gap-1.5 transition-transform ${
+                          isFlyingHandStart
+                            ? 'bg-cyan-950/90 text-cyan-100 border-cyan-500/60'
+                            : 'bg-emerald-950/90 text-emerald-100 border-emerald-500/60'
+                        } ${
                           draggingLine === 'foot' || editingLine === 'foot'
                             ? 'border-white scale-105 ring-2 ring-emerald-400'
                             : isCalibrating
-                            ? 'border-emerald-400 ring-1 ring-emerald-400/50'
-                            : 'border-emerald-500/60'
+                            ? 'ring-1 ring-emerald-400/50'
+                            : ''
                         }`}
                       >
-                        <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                        <span>START – Noha</span>
+                        <span className={`w-2 h-2 rounded-full ${isFlyingHandStart ? 'bg-cyan-400' : 'bg-emerald-400'}`} />
+                        <span>
+                          {isFlyingHandStart
+                            ? pickLang(lang, 'START ÚSEKU – Ruka (letmý)', 'SEGMENT START – Hand (flying)', 'ABSCHNITT-START – Hand (fliegend)')
+                            : pickLang(lang, 'START – Noha', 'START – Foot', 'START – Fuß')}
+                        </span>
                         {(isCalibrating || editingLine === 'foot') && (
                           <span className="text-emerald-300 font-black">↕</span>
                         )}
@@ -5174,7 +6769,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                           type="button"
                           onClick={() => updateCalibration('startY', -1)}
                           className="w-8 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 active:scale-95 text-white font-black text-sm flex items-center justify-center"
-                          title="Posunout výš (-1%)"
+                          title={pickLang(lang, 'Posunout výš (-1%)', 'Move higher (-1%)', 'Höher schieben (-1%)')}
                         >
                           −
                         </button>
@@ -5185,7 +6780,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                           type="button"
                           onClick={() => updateCalibration('startY', 1)}
                           className="w-8 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 active:scale-95 text-white font-black text-sm flex items-center justify-center"
-                          title="Posunout níž (+1%)"
+                          title={pickLang(lang, 'Posunout níž (+1%)', 'Move lower (+1%)', 'Tiefer schieben (+1%)')}
                         >
                           +
                         </button>
@@ -5197,7 +6792,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                             setIsCalibrating(false);
                           }}
                           className="ml-1 px-2.5 h-7 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white text-[11px] font-bold flex items-center gap-1"
-                          title="Uložit a zavřít"
+                          title={pickLang(lang, 'Uložit a zavřít', 'Save & close', 'Speichern & schließen')}
                         >
                           <Check className="w-3.5 h-3.5" />
                         </button>
@@ -5255,7 +6850,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     >
                       <div className="w-4 h-4 rounded-full bg-red-500 border-2 border-white shadow-[0_0_12px_rgba(239,68,68,0.95)]" />
                       <span className="px-1.5 py-0.5 rounded bg-red-600/90 text-white text-[9px] font-black shadow">
-                        Ruka
+                        {pickLang(lang, 'Ruka', 'Hand', 'Hand')}
                       </span>
                     </div>
 
@@ -5273,7 +6868,11 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                       }}
                       style={{ left: `${trackedPose.body.x}%`, top: `${trackedPose.body.y}%` }}
                       className="pointer-events-auto cursor-pointer absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1 group/lock"
-                      title={lockedClimber ? 'Zafixováno (klepnutím odemknete)' : 'Klepnutím zafixujete tohoto lezce'}
+                      title={
+                        lockedClimber
+                          ? pickLang(lang, 'Zafixováno (klepnutím odemknete)', 'Locked (tap to unlock)', 'Fixiert (antippen zum Lösen)')
+                          : pickLang(lang, 'Klepnutím zafixujete tohoto lezce', 'Tap to lock this climber', 'Antippen zum Fixieren')
+                      }
                     >
                       <div
                         className={`w-4 h-4 rounded-full bg-blue-500 border-2 shadow-[0_0_12px_rgba(59,130,246,0.95)] transition-transform group-hover/lock:scale-125 ${
@@ -5286,7 +6885,11 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                         }`}
                       >
                         {lockedClimber && <Lock className="w-2.5 h-2.5" />}
-                        <span>{lockedClimber ? 'Zafixováno' : 'Tělo'}</span>
+                        <span>
+                          {lockedClimber
+                            ? pickLang(lang, 'Zafixováno', 'Locked', 'Fixiert')
+                            : pickLang(lang, 'Tělo', 'Body', 'Körper')}
+                        </span>
                       </span>
                     </button>
 
@@ -5297,7 +6900,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     >
                       <div className="w-4 h-4 rounded-full bg-emerald-500 border-2 border-white shadow-[0_0_12px_rgba(16,185,129,0.95)]" />
                       <span className="px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[9px] font-black shadow">
-                        Noha
+                        {pickLang(lang, 'Noha', 'Foot', 'Fuß')}
                       </span>
                     </div>
                   </>
@@ -5317,11 +6920,11 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     className={`pointer-events-auto cursor-pointer absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1 transition-opacity ${
                       lockedClimber && !isPickingClimber ? 'opacity-45 hover:opacity-95' : 'opacity-90 hover:scale-110'
                     }`}
-                    title="Klepnutím přepnete a zafixujete tuto osobu"
+                    title={pickLang(lang, 'Klepnutím přepnete a zafixujete tuto osobu', 'Tap to switch and lock this person', 'Antippen zum Wechseln und Fixieren')}
                   >
                     <div className="w-3.5 h-3.5 rounded-full bg-slate-900/80 border-2 border-amber-300 shadow-md" />
                     <span className="px-1.5 py-0.5 rounded bg-slate-900/85 text-amber-200 text-[9px] font-bold border border-amber-300/40">
-                      Zafixovat
+                      {pickLang(lang, 'Zafixovat', 'Lock', 'Fixieren')}
                     </span>
                   </button>
                 ))}
@@ -5337,8 +6940,13 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     <span>
                       {falseStartReason ||
                         (reactionTime === 0
-                          ? 'ULILÝ START (před pípnutím)'
-                          : `ULILÝ START (${reactionTime.toFixed(3)}s < 0.100s)`)}
+                          ? pickLang(lang, 'ULITÝ START (před pípnutím)', 'FALSE START (before beep)', 'FEHLSTART (vor Signal)')
+                          : pickLang(
+                              lang,
+                              `ULITÝ START (${reactionTime.toFixed(3)}s < 0.100s)`,
+                              `FALSE START (${reactionTime.toFixed(3)}s < 0.100s)`,
+                              `FEHLSTART (${reactionTime.toFixed(3)}s < 0.100s)`
+                            ))}
                     </span>
                   </div>
                 )}
@@ -5346,17 +6954,29 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 {countdownState === 'armed' && (
                   <div className="mb-2 px-4 py-1.5 bg-emerald-500/90 text-white font-black text-xs uppercase tracking-wider rounded-full shadow-lg animate-pulse">
                     {isAiCameraMode
-                      ? `ČEKÁ SE AŽ NOHA PŘEKROČÍ LINII (${startZoneY}%)`
-                      : 'SENZOR AKTIVNÍ — ČEKÁ SE NA START'}
+                      ? isFlyingHandStart
+                        ? pickLang(
+                            lang,
+                            `ČEKÁ SE AŽ RUKA PROLETÍ SPODNÍ LINIÍ (${startZoneY}%)`,
+                            `WAITING FOR HAND TO CROSS BOTTOM LINE (${startZoneY}%)`,
+                            `WARTE AUF HAND AN UNTERER LINIE (${startZoneY}%)`
+                          )
+                        : pickLang(
+                            lang,
+                            `ČEKÁ SE AŽ NOHA PŘEKROČÍ LINII (${startZoneY}%)`,
+                            `WAITING FOR FOOT TO CROSS LINE (${startZoneY}%)`,
+                            `WARTE AUF FUSS ÜBER LINIE (${startZoneY}%)`
+                          )
+                      : pickLang(lang, 'SENZOR AKTIVNÍ — ČEKÁ SE NA START', 'SENSOR ARMED — WAITING FOR START', 'SENSOR SCHARF — WARTE AUF START')}
                   </div>
                 )}
 
                 {countdownState !== 'idle' && countdownState !== 'started' && countdownState !== 'armed' && (
                   <div className="mb-2 px-5 py-1.5 bg-amber-500 text-slate-950 font-black text-xs sm:text-sm uppercase tracking-widest rounded-full shadow-lg flex items-center gap-2 animate-pulse">
                     <span>
-                      {countdownState === 'marks' && '🏁 AT YOUR MARKS (NA MÍSTA)'}
-                      {countdownState === 'ready' && '⚡ READY (PŘIPRAVIT SE)'}
-                      {countdownState === 'beeps' && '🔊 3... 2... 1... (HLÍDÁM ULITÝ START)'}
+                      {countdownState === 'marks' && pickLang(lang, '🏁 AT YOUR MARKS (NA MÍSTA)', '🏁 AT YOUR MARKS', '🏁 AUF DIE PLÄTZE')}
+                      {countdownState === 'ready' && pickLang(lang, '⚡ READY (PŘIPRAVIT SE)', '⚡ READY', '⚡ FERTIG')}
+                      {countdownState === 'beeps' && pickLang(lang, '🔊 3... 2... 1... (HLÍDÁM ULITÝ START)', '🔊 3... 2... 1... (FALSE START CHECK)', '🔊 3... 2... 1... (FEHLSTART-PRÜFUNG)')}
                     </span>
                   </div>
                 )}
@@ -5375,7 +6995,12 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 className="absolute top-2.5 left-2.5 right-2.5 z-30 px-2.5 py-1.5 rounded-xl bg-slate-950/90 border border-white/20 backdrop-blur-md flex flex-wrap items-center justify-between gap-2 shadow-xl text-[10px]"
               >
                 <span className="text-slate-200 font-bold">
-                  Táhněte nebo podržte libovolnou linii pro úpravu (±)
+                  {pickLang(
+                    lang,
+                    'Nastavte jen Spodní (Start) a Horní (Cíl) linii · Mezičas se dopočítá sám',
+                    'Set only Bottom (Start) & Top (Finish) lines · Splits auto-calculated',
+                    'Nur Untere (Start) & Obere (Ziel) Linie setzen · Zwischenzeiten automatisch'
+                  )}
                 </span>
                 <div className="flex items-center gap-1.5">
                   <button
@@ -5383,7 +7008,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     onClick={resetCategoryCalibration}
                     className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold"
                   >
-                    Výchozí
+                    {pickLang(lang, 'Výchozí', 'Defaults', 'Standard')}
                   </button>
                   <button
                     type="button"
@@ -5395,7 +7020,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1"
                   >
                     <Check className="w-3 h-3" />
-                    <span>Hotovo</span>
+                    <span>{pickLang(lang, 'Hotovo', 'Done', 'Fertig')}</span>
                   </button>
                 </div>
               </div>
@@ -5415,14 +7040,14 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 {isPostRollRecording && (
                   <div className="flex items-center justify-between gap-2 px-2.5 py-1 rounded-xl bg-amber-950/70 border border-amber-400/40 text-amber-200 text-[11px] font-bold">
                     <span className="animate-pulse">
-                      🎬 Nahrávám +{videoTrimMarginSec}s po dohmatu ({postRollRemainingSec}s)...
+                      🎬 {pickLang(lang, `Nahrávám +${videoTrimMarginSec}s po dohmatu`, `Recording +${videoTrimMarginSec}s post-finish`, `Aufnahme +${videoTrimMarginSec}s nach Ziel`)} ({postRollRemainingSec}s)...
                     </span>
                     <button
                       type="button"
                       onClick={() => finalizePostRollNowRef.current?.()}
                       className="px-2 py-0.5 rounded-lg bg-amber-500 text-slate-950 text-[10px] font-black"
                     >
-                      Ukončit hned
+                      {pickLang(lang, 'Ukončit hned', 'Stop now', 'Jetzt beenden')}
                     </button>
                   </div>
                 )}
@@ -5434,7 +7059,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                         <span>{finishedRun.totalTime.toFixed(3)}s</span>
                         {finishedRun.isFalseStart ? (
                           <span className="px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-black">
-                            ULILÝ START
+                            {pickLang(lang, 'ULITÝ START', 'FALSE START', 'FEHLSTART')}
                           </span>
                         ) : (
                           finishedRun.reactionTime > 0 && (
@@ -5444,9 +7069,17 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                           )
                         )}
                       </div>
-                      <div className="text-[10px] text-slate-300 font-mono mt-0.5">
-                        {finishedRun.splits.split1.toFixed(2)}s · {finishedRun.splits.split2.toFixed(2)}s ·{' '}
-                        {finishedRun.splits.split3.toFixed(2)}s
+                      <div className="text-[10px] text-slate-300 font-mono mt-0.5 tabular-nums">
+                        {finishedRun.segmentId &&
+                        finishedRun.segmentId !== 'full' &&
+                        finishedRun.segmentId !== '0_10'
+                          ? `${pickLang(lang, 'Úsek:', 'Segment:', 'Abschnitt:')} ${finishedRun.segmentLabel || finishedRun.segmentId}`
+                          : ((finishedRun.routeCategory === 'youth_u15' ||
+                              finishedRun.routeCategory === 'youth_u13') &&
+                              finishedRun.splits.split2 === 0) ||
+                            finishedRun.segmentId === '0_10'
+                          ? `0–5m: ${finishedRun.splits.split1.toFixed(2)}s · 5–10m: ${finishedRun.splits.split3.toFixed(2)}s`
+                          : `${finishedRun.splits.split1.toFixed(2)}s · ${finishedRun.splits.split2.toFixed(2)}s · ${finishedRun.splits.split3.toFixed(2)}s`}
                       </div>
                     </div>
                   </div>
@@ -5455,20 +7088,20 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                       type="button"
                       onClick={() => enqueueRunSaveAndReadyNext('download')}
                       className="px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white flex items-center gap-1"
-                      title="Zařadit video k uložení na pozadí a ihned uvolnit časomíru pro dalšího lezce"
+                      title={pickLang(lang, 'Zařadit video k uložení na pozadí a ihned uvolnit časomíru pro dalšího lezce', 'Queue background video save and ready timer for next climber', 'Video im Hintergrund speichern & Timer für nächsten Kletterer freigeben')}
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>Uložit</span>
+                      <span>{pickLang(lang, 'Uložit', 'Save', 'Speichern')}</span>
                     </button>
                     {recordVideoOnRun && (
                       <button
                         type="button"
                         onClick={() => enqueueRunSaveAndReadyNext('share')}
                         className="px-2.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white flex items-center gap-1"
-                        title="Připravit video na pozadí pro Disk a ihned uvolnit časomíru"
+                        title={pickLang(lang, 'Připravit video na pozadí pro Disk a ihned uvolnit časomíru', 'Prepare video in background for Drive and unlock timer', 'Video für Drive vorbereiten & Timer freigeben')}
                       >
                         <Cloud className="w-3.5 h-3.5" />
-                        <span>Disk</span>
+                        <span>{pickLang(lang, 'Disk', 'Drive', 'Drive')}</span>
                       </button>
                     )}
                     <button
@@ -5477,13 +7110,13 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                       className="px-2.5 py-1.5 rounded-xl bg-red-600/85 hover:bg-red-500 text-white flex items-center gap-1"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span>Smazat</span>
+                      <span>{pickLang(lang, 'Smazat', 'Delete', 'Löschen')}</span>
                     </button>
                     <button
                       type="button"
                       onClick={handleGestureRestart}
                       className="px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white flex items-center gap-1"
-                      title="Nový pokus"
+                      title={pickLang(lang, 'Nový pokus', 'New attempt', 'Neuer Versuch')}
                     >
                       <RotateCcw className="w-3.5 h-3.5" />
                     </button>
@@ -5503,7 +7136,9 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <Cloud className="w-4 h-4 text-blue-400" />
-                      <span className="font-bold text-xs text-white">Odeslat video na Disk</span>
+                      <span className="font-bold text-xs text-white">
+                        {pickLang(lang, 'Odeslat video na Disk', 'Upload video to Drive', 'Video auf Drive hochladen')}
+                      </span>
                     </div>
                     <button
                       type="button"
@@ -5514,7 +7149,12 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     </button>
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Stáhněte video na pozadí a nahrajte ho do svého cloudového úložiště:
+                    {pickLang(
+                      lang,
+                      'Stáhněte video na pozadí a nahrajte ho do svého cloudového úložiště:',
+                      'Download the video in the background and upload it to your cloud storage:',
+                      'Video im Hintergrund laden und in Ihren Cloud-Speicher hochladen:'
+                    )}
                   </p>
                   <div className="grid grid-cols-2 gap-2 text-xs">
                     <a
@@ -5523,7 +7163,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                       rel="noopener noreferrer"
                       className="p-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 flex items-center justify-between text-white font-bold"
                     >
-                      <span>📁 Google Disk</span>
+                      <span>📁 Google Drive</span>
                       <ExternalLink className="w-3.5 h-3.5 text-slate-400" />
                     </a>
                     <a
@@ -5543,20 +7183,80 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                       className="font-bold text-emerald-400 hover:underline flex items-center gap-1"
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>Stáhnout video do zařízení</span>
+                      <span>{pickLang(lang, 'Stáhnout video do zařízení', 'Download video to device', 'Video auf Gerät laden')}</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setShowCloudPicker(false)}
                       className="text-slate-400 hover:text-white font-semibold"
                     >
-                      Hotovo
+                      {pickLang(lang, 'Hotovo', 'Done', 'Fertig')}
                     </button>
                   </div>
                 </div>
               </div>
             )}
           </div>
+
+          {/* Active Segment Banner when measuring a Training Segment */}
+          {isSegmentTraining && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-300 dark:border-blue-800 text-xs">
+              <div className="flex items-center gap-2 text-blue-900 dark:text-blue-200 font-bold">
+                <Target className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                <span>
+                  {pickLang(lang, 'Měření úseku:', 'Segment timing:', 'Abschnittsmessung:')} {activeSegment.label} (
+                  {isFlyingHandStart
+                    ? pickLang(lang, 'letmý start rukou', 'flying hand start', 'fliegender Handstart')
+                    : pickLang(lang, 'start nohou ze země', 'foot start from pad', 'Fußstart vom Block')}
+                  ) · {pickLang(lang, 'Odděleno od PB celé stěny', 'Separate from full-wall PB', 'Getrennt vom Gesamt-PB')}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextHeadphone = !activeSegment.headphoneStart;
+                    const next = { ...activeSegment, headphoneStart: nextHeadphone };
+                    saveWallSegmentConfig(next);
+                    onWallSegmentChange?.(next);
+                    if (nextHeadphone) {
+                      startHeadphoneRemoteControl({
+                        title: pickLang(
+                          lang,
+                          `Fifteen · Úsek ${activeSegment.label}`,
+                          `Fifteen · Segment ${activeSegment.label}`,
+                          `Fifteen · Abschnitt ${activeSegment.label}`
+                        ),
+                        artist: pickLang(lang, 'Klepněte na sluchátko pro START', 'Click headphone button to START', 'Kopfhörer-Taste für START drücken'),
+                        onPrimary: () => {
+                          triggerSoloStartRef.current(false);
+                        },
+                      });
+                    }
+                  }}
+                  className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition-colors ${
+                    activeSegment.headphoneStart
+                      ? 'bg-blue-600 border-blue-500 text-white shadow-sm'
+                      : 'bg-white dark:bg-slate-900 border-blue-300 dark:border-blue-700 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60'
+                  }`}
+                  title={pickLang(lang, 'Přepnout startování kliknutím na sluchátko', 'Toggle headphone-click start', 'Kopfhörer-Start umschalten')}
+                >
+                  <Headphones className="w-3.5 h-3.5" />
+                  <span>{pickLang(lang, 'Sluchátko', 'Headphone', 'Kopfhörer')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    saveWallSegmentConfig(DEFAULT_WALL_SEGMENT_CONFIG);
+                    onWallSegmentChange?.(DEFAULT_WALL_SEGMENT_CONFIG);
+                  }}
+                  className="px-2.5 py-1 rounded-xl bg-white dark:bg-slate-900 border border-blue-300 dark:border-blue-700 text-blue-700 dark:text-blue-300 text-[11px] font-bold hover:bg-blue-100 dark:hover:bg-blue-900/60"
+                >
+                  {pickLang(lang, 'Přepnout na celou stěnu', 'Switch to full wall', 'Auf ganze Wand wechseln')}
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Helper Banner OUTSIDE the video frame (controlled via Settings showTimerHints) */}
           {!isCameraExpanded && showTimerHints && (
@@ -5566,34 +7266,50 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   <Target className="w-4 h-4 text-emerald-500 shrink-0" />
                   <span>
                     {isAiCameraMode
-                      ? `🟢 Start (${startZoneY}%) → 🔵 ${isYouthCategory ? '3.3m' : '5m'} (${split1ZoneY}%) → 🟣 ${
-                          isYouthCategory ? '6.6m' : '10m'
-                        } (${split2ZoneY}%) → 🔴 Cíl (${finishZoneY}%) · Podržením linie ji upravíte (±)${
-                          ifscStartWithCamera ? ' · IFSC ZAP' : ''
-                        }`
-                      : 'Kamera nahrává video výlezu. Klepnutím na displej spustíte nebo zastavíte časomíru.'}
+                      ? `${
+                          isFlyingHandStart
+                            ? pickLang(lang, '🔵 Start úseku – Ruka', '🔵 Segment Start – Hand', '🔵 Abschnitt-Start – Hand')
+                            : pickLang(lang, '🟢 Start', '🟢 Start', '🟢 Start')
+                        } (${startZoneY}%) → ${
+                          hasSplit2Gate
+                            ? `5m (${split1ZoneY}%) → 10m (${split2ZoneY}%) → `
+                            : hasSplit1Gate
+                            ? `🔵 5m (${split1ZoneY}%) → `
+                            : ''
+                        }${pickLang(lang, '🔴 Cíl', '🔴 Finish', '🔴 Ziel')} (${finishZoneY}%) · ${pickLang(
+                          lang,
+                          'Podržením Spodní/Horní linie ji upravíte',
+                          'Long-press Bottom/Top line to adjust',
+                          'Untere/Obere Linie gedrückt halten zum Anpassen'
+                        )}${ifscStartWithCamera && !isFlyingHandStart ? pickLang(lang, ' · IFSC ZAP', ' · IFSC ON', ' · IFSC AN') : ''}`
+                      : pickLang(
+                          lang,
+                          'Kamera nahrává video výlezu. Klepnutím na displej spustíte nebo zastavíte časomíru.',
+                          'Camera records the climb. Tap screen to start or stop timer.',
+                          'Kamera nimmt den Lauf auf. Zum Starten/Stoppen Display antippen.'
+                        )}
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
                   {isAiCameraMode ? (
                     <span className="text-emerald-600 dark:text-emerald-400 font-bold">
                       {poseEngineState === 'mediapipe'
-                        ? '● AI Kostra (MediaPipe: Noha / Tělo / Ruka)'
+                        ? pickLang(lang, '● AI Kostra (MediaPipe: Noha / Tělo / Ruka)', '● AI Skeleton (MediaPipe: Foot / Body / Hand)', '● KI-Skelett (MediaPipe: Fuß / Körper / Hand)')
                         : poseEngineState === 'loading'
-                        ? '● Načítám AI rozpoznávání postavy...'
-                        : '● Záložní detekce pohybu'}
+                        ? pickLang(lang, '● Načítám AI rozpoznávání postavy...', '● Loading AI pose detection...', '● Lade KI-Pose-Erkennung...')
+                        : pickLang(lang, '● Záložní detekce pohybu', '● Fallback motion tracking', '● Fallback-Bewegungserkennung')}
                     </span>
                   ) : (
-                    <span>Pouze videozáznam bez AI detekce</span>
+                    <span>{pickLang(lang, 'Pouze videozáznam bez AI detekce', 'Video recording only (no AI tracking)', 'Nur Videoaufnahme ohne KI-Tracking')}</span>
                   )}
                 </div>
               </div>
               <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-3 gap-y-1 pt-1 border-t border-slate-100 dark:border-slate-800 text-[10px] text-slate-500 dark:text-slate-400 font-semibold">
-                <span>Gesta jen v režimu Celý displej:</span>
-                <span>← Doleva: Uložit</span>
-                <span>2× → Dvěma prsty doprava: Smazat</span>
-                <span>↑ Nahoru: Restart</span>
-                <span>↓ Dolů: Zpět</span>
+                <span>{pickLang(lang, 'Gesta jen v režimu Celý displej:', 'Fullscreen gestures only:', 'Gesten nur im Vollbild:')}</span>
+                <span>{pickLang(lang, '← Doleva: Uložit', '← Left: Save', '← Links: Speichern')}</span>
+                <span>{pickLang(lang, '2× → Dvěma prsty doprava: Smazat', '2× → Two fingers right: Delete', '2× → Zwei Finger rechts: Löschen')}</span>
+                <span>{pickLang(lang, '↑ Nahoru: Restart', '↑ Up: Restart', '↑ Hoch: Neustart')}</span>
+                <span>{pickLang(lang, '↓ Dolů: Zpět', '↓ Down: Back', '↓ Runter: Zurück')}</span>
               </div>
             </div>
           )}
@@ -5611,8 +7327,13 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               <span>
                 {falseStartReason ||
                   (reactionTime === 0
-                    ? 'Ulilý start (před pípnutím)'
-                    : `Ulilý start (${reactionTime.toFixed(3)}s < 0.100s)`)}
+                    ? pickLang(lang, 'Ulitý start (před pípnutím)', 'False start (before beep)', 'Fehlstart (vor Signal)')
+                    : pickLang(
+                        lang,
+                        `Ulitý start (${reactionTime.toFixed(3)}s < 0.100s)`,
+                        `False start (${reactionTime.toFixed(3)}s < 0.100s)`,
+                        `Fehlstart (${reactionTime.toFixed(3)}s < 0.100s)`
+                      ))}
               </span>
             </div>
           )}
@@ -5621,15 +7342,17 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
           {countdownState === 'armed' && (
             <div className="mb-2 inline-flex items-center gap-2 px-3.5 py-1.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/50 font-bold text-xs uppercase tracking-wider rounded-full animate-pulse shadow-md">
               <Radio className="w-4 h-4 text-emerald-400" />
-              <span>Čeká se na startovní pohyb / zvuk...</span>
+              <span>
+                {pickLang(lang, 'Čeká se na startovní pohyb / zvuk...', 'Waiting for start motion / sound...', 'Warte auf Startbewegung / Ton...')}
+              </span>
             </div>
           )}
 
           {countdownState !== 'idle' && countdownState !== 'started' && countdownState !== 'armed' && (
-            <div className="mb-2 inline-flex items-center gap-2 px-4 py-1.5 bg-amber-500 text-slate-950 font-black text-xs uppercase tracking-wider rounded-full shadow-md animate-pulse">
+            <div className="mb-2 inline-flex items-center gap-2 px-4 py-1.5 bg-amber-500 text-slate-950 font-black text-xs sm:text-sm uppercase tracking-wider rounded-full shadow-md animate-pulse">
               <span>
-                {countdownState === 'marks' && '🏁 AT YOUR MARKS (NA MÍSTA)'}
-                {countdownState === 'ready' && '⚡ READY (PŘIPRAVIT SE)'}
+                {countdownState === 'marks' && pickLang(lang, '🏁 AT YOUR MARKS (NA MÍSTA)', '🏁 AT YOUR MARKS', '🏁 AUF DIE PLÄTZE')}
+                {countdownState === 'ready' && pickLang(lang, '⚡ READY (PŘIPRAVIT SE)', '⚡ READY', '⚡ FERTIG')}
                 {countdownState === 'beeps' && '🔊 3... 2... 1...'}
               </span>
             </div>
@@ -5641,51 +7364,61 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               {formatChrono(elapsedMs)}
             </div>
             <div className="text-[10px] sm:text-[11px] font-mono tracking-widest text-slate-400 uppercase mt-1">
-              {isRunning ? 'MĚŘENÍ BĚŽÍ' : `${routeDef.heightMeters.toFixed(0)}m Speed Chrono`}
+              {isRunning ? pickLang(lang, 'MĚŘENÍ BĚŽÍ', 'TIMING RUNNING', 'ZEITNAHME LÄUFT') : `${routeDef.heightMeters.toFixed(0)}m Speed Chrono`}
             </div>
           </div>
         </div>
       )}
 
       {/* Split Gates Bar */}
-      <div className="grid grid-cols-3 gap-2 max-w-md mx-auto text-left">
-        <button
-          onClick={() => recordSplit(1)}
-          disabled={!isRunning || split1Time !== null}
-          className={`min-h-[50px] p-2.5 rounded-2xl border transition-all flex flex-col justify-center ${
-            split1Time
-              ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-300'
-              : isRunning
-              ? 'bg-slate-900 border-slate-700 active:scale-95 text-slate-200'
-              : 'bg-slate-900/40 border-slate-800 text-slate-600'
-          }`}
-        >
-          <span className="text-[10px] font-bold text-slate-400">
-            {isYouthCategory ? '1. ÚSEK (3.3m)' : '1. ÚSEK (5m)'}
-          </span>
-          <span className="text-base font-mono font-bold">
-            {split1Time ? `${split1Time.toFixed(2)}s` : isRunning ? 'Zapsat' : '—'}
-          </span>
-        </button>
+      <div
+        className={`grid gap-2 max-w-md mx-auto text-left ${
+          hasSplit2Gate ? 'grid-cols-3' : hasSplit1Gate ? 'grid-cols-2' : 'grid-cols-1 max-w-xs'
+        }`}
+      >
+        {hasSplit1Gate && (
+          <button
+            onClick={() => recordSplit(1)}
+            disabled={!isRunning || split1Time !== null}
+            className={`min-h-[50px] p-2.5 rounded-2xl border transition-all flex flex-col justify-center ${
+              split1Time
+                ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-300'
+                : isRunning
+                ? 'bg-slate-900 border-slate-700 active:scale-95 text-slate-200'
+                : 'bg-slate-900/40 border-slate-800 text-slate-600'
+            }`}
+          >
+            <span className="text-[10px] font-bold text-slate-400">
+              {hasSplit2Gate
+                ? pickLang(lang, '1. MEZIČAS (5m)', '1st SPLIT (5m)', '1. ZWISCHENZEIT (5m)')
+                : pickLang(lang, 'MEZIČAS (5m)', 'SPLIT (5m)', 'ZWISCHENZEIT (5m)')}
+            </span>
+            <span className="text-base font-mono font-bold tabular-nums">
+              {split1Time ? `${split1Time.toFixed(2)}s` : isRunning ? pickLang(lang, 'Zapsat', 'Record', 'Erfassen') : '—'}
+            </span>
+          </button>
+        )}
 
-        <button
-          onClick={() => recordSplit(2)}
-          disabled={!isRunning || split2Time !== null}
-          className={`min-h-[50px] p-2.5 rounded-2xl border transition-all flex flex-col justify-center ${
-            split2Time
-              ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-300'
-              : isRunning && split1Time
-              ? 'bg-slate-900 border-slate-700 active:scale-95 text-slate-200'
-              : 'bg-slate-900/40 border-slate-800 text-slate-600'
-          }`}
-        >
-          <span className="text-[10px] font-bold text-slate-400">
-            {isYouthCategory ? '2. ÚSEK (6.6m)' : '2. ÚSEK (10m)'}
-          </span>
-          <span className="text-base font-mono font-bold">
-            {split2Time ? `${split2Time.toFixed(2)}s` : isRunning ? 'Zapsat' : '—'}
-          </span>
-        </button>
+        {hasSplit2Gate && (
+          <button
+            onClick={() => recordSplit(2)}
+            disabled={!isRunning || split2Time !== null}
+            className={`min-h-[50px] p-2.5 rounded-2xl border transition-all flex flex-col justify-center ${
+              split2Time
+                ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-300'
+                : isRunning && split1Time
+                ? 'bg-slate-900 border-slate-700 active:scale-95 text-slate-200'
+                : 'bg-slate-900/40 border-slate-800 text-slate-600'
+            }`}
+          >
+            <span className="text-[10px] font-bold text-slate-400">
+              {pickLang(lang, '2. MEZIČAS (10m)', '2nd SPLIT (10m)', '2. ZWISCHENZEIT (10m)')}
+            </span>
+            <span className="text-base font-mono font-bold tabular-nums">
+              {split2Time ? `${split2Time.toFixed(2)}s` : isRunning ? pickLang(lang, 'Zapsat', 'Record', 'Erfassen') : '—'}
+            </span>
+          </button>
+        )}
 
         <button
           onClick={isRunning ? stopTimer : undefined}
@@ -5697,7 +7430,9 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
           }`}
         >
           <span className="text-[10px] font-bold text-slate-400">
-            DOHMAT ({routeDef.heightMeters.toFixed(0)}m)
+            {isSegmentTraining
+              ? `${pickLang(lang, 'DOHMAT', 'FINISH', 'ZIEL')} (${activeSegment.label})`
+              : `${pickLang(lang, 'DOHMAT', 'FINISH', 'ZIEL')} (${routeDef.heightMeters.toFixed(0)}m)`}
           </span>
           <span className="text-base font-mono font-bold">
             {isRunning ? 'STOP!' : '—'}
@@ -5726,7 +7461,11 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               countdownState === 'beeps' ? (
                 <>
                   <Square className="w-5 h-5 fill-current" />
-                  <span>{countdownState === 'armed' ? 'Zrušit hlídání' : 'Zrušit odpočet'}</span>
+                  <span>
+                    {countdownState === 'armed'
+                      ? pickLang(lang, 'Zrušit hlídání', 'Disarm sensor', 'Sensor ausschalten')
+                      : pickLang(lang, 'Zrušit odpočet', 'Cancel countdown', 'Countdown abbrechen')}
+                  </span>
                 </>
               ) : startMode === 'camera_motion' && ifscStartWithCamera ? (
                 <>
@@ -5736,7 +7475,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               ) : (
                 <>
                   <Radio className="w-5 h-5" />
-                  <span>Aktivovat senzor</span>
+                  <span>{pickLang(lang, 'Aktivovat senzor', 'Arm sensor', 'Sensor scharfstellen')}</span>
                 </>
               )}
             </button>
@@ -5747,7 +7486,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               className="flex-1 sm:flex-none min-h-[56px] sm:min-w-[220px] px-6 py-3 bg-red-600 hover:bg-red-500 text-white font-black text-base rounded-2xl shadow-lg shadow-red-600/30 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
             >
               <Play className="w-5 h-5 fill-current" />
-              <span>{startMode === 'ifsc_countdown' ? 'Start (Odpočet)' : 'Start'}</span>
+              <span>{startMode === 'ifsc_countdown' ? pickLang(lang, 'Start (Odpočet)', 'Start (Countdown)', 'Start (Countdown)') : 'Start'}</span>
             </button>
           )
         ) : (
@@ -5756,13 +7495,13 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
             className="flex-1 sm:flex-none min-h-[56px] sm:min-w-[220px] px-6 py-3 bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-base rounded-2xl shadow-lg transition-all flex items-center justify-center gap-2"
           >
             <Square className="w-5 h-5 fill-current" />
-            <span>Dohmat (Cíl)</span>
+            <span>{pickLang(lang, 'Dohmat (Cíl)', 'Finish (Pad)', 'Ziel (Anschlag)')}</span>
           </button>
         )}
 
         <button
           onClick={resetTimer}
-          title="Reset stopek"
+          title={pickLang(lang, 'Reset stopek', 'Reset timer', 'Timer zurücksetzen')}
           className="min-h-[56px] min-w-[56px] px-3 bg-slate-900 hover:bg-slate-800 text-slate-300 rounded-2xl border border-slate-800 transition-colors flex items-center justify-center active:scale-95"
         >
           <RotateCcw className="w-5 h-5" />
@@ -5781,25 +7520,31 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               <span className="text-xs font-bold text-slate-500">
                 ·{' '}
                 {finishedRun.routeCategory === 'adults_15m'
-                  ? '15m Dospělí'
+                  ? pickLang(lang, '15m Dospělí', '15m Adults', '15m Erwachsene')
                   : finishedRun.routeCategory === 'youth_u15'
                   ? '10m U15'
                   : '10m U13'}
+                {finishedRun.segmentId && finishedRun.segmentId !== 'full'
+                  ? ` · ${pickLang(lang, 'Úsek', 'Segment', 'Abschnitt')} ${finishedRun.segmentLabel || finishedRun.segmentId}`
+                  : ''}
               </span>
               {finishedRun.isFalseStart ? (
                 <span className="px-2 py-0.5 rounded-full bg-red-600 text-white text-[11px] font-black">
-                  🚨 ULILÝ START
+                  🚨 {pickLang(lang, 'ULITÝ START', 'FALSE START', 'FEHLSTART')}
                 </span>
               ) : (
                 finishedRun.reactionTime > 0 && (
                   <span className="text-xs font-mono font-bold text-amber-600 dark:text-amber-400">
-                    · ⚡ Reakce {finishedRun.reactionTime.toFixed(3)}s
+                    · ⚡ {pickLang(lang, 'Reakce', 'Reaction', 'Reaktion')} {finishedRun.reactionTime.toFixed(3)}s
                   </span>
                 )
               )}
               {finishedRun.isPersonalBest && !finishedRun.isFalseStart && (
                 <span className="text-xs font-black text-amber-600 dark:text-amber-400">
-                  · Nový PB!
+                  ·{' '}
+                  {finishedRun.segmentId && finishedRun.segmentId !== 'full'
+                    ? pickLang(lang, 'Úsek PB!', 'Segment PB!', 'Abschnitt PB!')
+                    : pickLang(lang, 'Nový PB!', 'New PB!', 'Neuer PB!')}
                 </span>
               )}
             </div>
@@ -5808,21 +7553,21 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               {showDeleteRunConfirm ? (
                 <div className="flex items-center gap-1.5 p-1 bg-red-50 dark:bg-red-950/60 rounded-xl border border-red-200 dark:border-red-900">
                   <span className="text-[11px] text-red-600 dark:text-red-300 px-1 font-bold">
-                    Smazat tento pokus?
+                    {pickLang(lang, 'Smazat tento pokus?', 'Delete this run?', 'Diesen Lauf löschen?')}
                   </span>
                   <button
                     type="button"
                     onClick={handleDeleteRunAttempt}
                     className="px-2.5 py-1 bg-red-600 hover:bg-red-700 text-white rounded-lg text-[11px] font-bold shadow-sm transition-colors"
                   >
-                    Ano, smazat
+                    {pickLang(lang, 'Ano, smazat', 'Yes, delete', 'Ja, löschen')}
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowDeleteRunConfirm(false)}
                     className="px-2 py-1 bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 rounded-lg text-[11px] transition-colors"
                   >
-                    Zrušit
+                    {pickLang(lang, 'Zrušit', 'Cancel', 'Abbrechen')}
                   </button>
                 </div>
               ) : (
@@ -5830,17 +7575,17 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   <button
                     onClick={() => setShowDeleteRunConfirm(true)}
                     className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:text-red-600 hover:border-red-300 dark:hover:border-red-800 text-xs font-bold transition-all flex items-center gap-1"
-                    title="Smazat tento naměřený pokus"
+                    title={pickLang(lang, 'Smazat tento naměřený pokus', 'Delete this recorded run', 'Diesen Lauf löschen')}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Smazat pokus</span>
+                    <span className="hidden sm:inline">{pickLang(lang, 'Smazat pokus', 'Delete run', 'Lauf löschen')}</span>
                   </button>
                   <button
                     onClick={() => onOpenAnalysis(finishedRun)}
                     className="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
-                    <span>Rozbor</span>
+                    <span>{pickLang(lang, 'Rozbor', 'Analysis', 'Analyse')}</span>
                   </button>
                 </>
               )}
@@ -5850,29 +7595,59 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
           {(() => {
             const runIsYouth =
               finishedRun.routeCategory === 'youth_u15' || finishedRun.routeCategory === 'youth_u13';
+            const runIsSegment = Boolean(finishedRun.segmentId && finishedRun.segmentId !== 'full');
+            const isSingleMidSplit =
+              (runIsYouth && finishedRun.splits.split2 === 0) || finishedRun.segmentId === '0_10';
+
+            if (runIsSegment && finishedRun.segmentId !== '0_10') {
+              return (
+                <div className="p-2.5 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
+                  <span className="text-slate-500 font-bold">
+                    {pickLang(lang, 'Úsek:', 'Segment:', 'Abschnitt:')} {finishedRun.segmentLabel || finishedRun.segmentId}
+                  </span>
+                  <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-white">
+                    {finishedRun.totalTime.toFixed(3)}s
+                  </span>
+                </div>
+              );
+            }
+
+            if (isSingleMidSplit) {
+              return (
+                <div className="grid grid-cols-2 gap-2 p-2 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-100 dark:border-slate-800 text-center text-xs">
+                  <div>
+                    <span className="text-[10px] text-slate-400 block font-bold">0–5m</span>
+                    <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-0.5 block">
+                      {finishedRun.splits.split1.toFixed(2)}s
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-slate-400 block font-bold">5–10m</span>
+                    <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-0.5 block">
+                      {finishedRun.splits.split3.toFixed(2)}s
+                    </span>
+                  </div>
+                </div>
+              );
+            }
+
             return (
               <div className="grid grid-cols-3 gap-2 p-2 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-100 dark:border-slate-800 text-center text-xs">
                 <div>
-                  <span className="text-[10px] text-slate-400 block font-bold">
-                    {runIsYouth ? '0–3.3m' : '0–5m'}
-                  </span>
-                  <span className="font-mono font-bold text-slate-900 dark:text-white mt-0.5 block">
+                  <span className="text-[10px] text-slate-400 block font-bold">0–5m</span>
+                  <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-0.5 block">
                     {finishedRun.splits.split1.toFixed(2)}s
                   </span>
                 </div>
                 <div>
-                  <span className="text-[10px] text-slate-400 block font-bold">
-                    {runIsYouth ? '3.3–6.6m' : '5–10m'}
-                  </span>
-                  <span className="font-mono font-bold text-slate-900 dark:text-white mt-0.5 block">
+                  <span className="text-[10px] text-slate-400 block font-bold">5–10m</span>
+                  <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-0.5 block">
                     {finishedRun.splits.split2.toFixed(2)}s
                   </span>
                 </div>
                 <div>
-                  <span className="text-[10px] text-slate-400 block font-bold">
-                    {runIsYouth ? '6.6–10m' : '10–15m'}
-                  </span>
-                  <span className="font-mono font-bold text-slate-900 dark:text-white mt-0.5 block">
+                  <span className="text-[10px] text-slate-400 block font-bold">10–15m</span>
+                  <span className="font-mono font-bold tabular-nums text-slate-900 dark:text-white mt-0.5 block">
                     {finishedRun.splits.split3.toFixed(2)}s
                   </span>
                 </div>
@@ -5885,14 +7660,14 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
             <div className="pt-2 border-t border-slate-100 dark:border-slate-800">
               <div className="p-2.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 flex items-center justify-between gap-2 text-xs font-bold text-amber-800 dark:text-amber-200">
                 <span className="animate-pulse">
-                  🎬 Dokončuji +{videoTrimMarginSec}s videozáznamu po dohmatu ({postRollRemainingSec}s)...
+                  🎬 {pickLang(lang, `Dokončuji +${videoTrimMarginSec}s videozáznamu po dohmatu`, `Finishing +${videoTrimMarginSec}s post-finish video`, `Schließe +${videoTrimMarginSec}s Video nach Ziel ab`)} ({postRollRemainingSec}s)...
                 </span>
                 <button
                   type="button"
                   onClick={() => finalizePostRollNowRef.current?.()}
                   className="px-2.5 py-1 rounded-xl bg-amber-500 text-slate-950 text-[11px] font-black"
                 >
-                  Ukončit hned
+                  {pickLang(lang, 'Ukončit hned', 'Stop now', 'Jetzt beenden')}
                 </button>
               </div>
             </div>
@@ -5906,29 +7681,34 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   <Video className="w-4 h-4 text-red-600" />
                   <span>
                     {videoTrimMarginSec > 0
-                      ? `Videozáznam (-${videoTrimMarginSec}s před startem / +${videoTrimMarginSec}s po cíli)`
-                      : 'Videozáznam'}
+                      ? pickLang(
+                          lang,
+                          `Videozáznam (-${videoTrimMarginSec}s před startem / +${videoTrimMarginSec}s po cíli)`,
+                          `Video clip (-${videoTrimMarginSec}s pre-start / +${videoTrimMarginSec}s post-finish)`,
+                          `Videoclip (-${videoTrimMarginSec}s vor Start / +${videoTrimMarginSec}s nach Ziel)`
+                        )
+                      : pickLang(lang, 'Videozáznam', 'Video clip', 'Videoclip')}
                   </span>
                 </span>
 
                 {showDeleteVideoConfirm ? (
                   <div className="flex items-center gap-1.5 p-1 bg-red-50 dark:bg-red-950/60 rounded-xl border border-red-200 dark:border-red-900">
                     <span className="text-[11px] text-red-600 dark:text-red-300 px-1 font-bold">
-                      Smazat video?
+                      {pickLang(lang, 'Smazat video?', 'Delete video?', 'Video löschen?')}
                     </span>
                     <button
                       type="button"
                       onClick={handleDeleteVideo}
                       className="px-2.5 py-1 bg-red-600 hover:bg-red-700 text-white rounded-lg text-[11px] font-bold shadow-sm transition-colors"
                     >
-                      Ano, smazat
+                      {pickLang(lang, 'Ano, smazat', 'Yes, delete', 'Ja, löschen')}
                     </button>
                     <button
                       type="button"
                       onClick={() => setShowDeleteVideoConfirm(false)}
                       className="px-2 py-1 bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-300 rounded-lg text-[11px] transition-colors"
                     >
-                      Zrušit
+                      {pickLang(lang, 'Zrušit', 'Cancel', 'Abbrechen')}
                     </button>
                   </div>
                 ) : (
@@ -5937,30 +7717,30 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                       type="button"
                       onClick={() => enqueueRunSaveAndReadyNext('download')}
                       className="px-2.5 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white transition-colors flex items-center gap-1 text-[11px] font-bold"
-                      title="Uložit video na pozadí do zařízení a uvolnit časomíru pro dalšího lezce"
+                      title={pickLang(lang, 'Uložit video na pozadí do zařízení a uvolnit časomíru pro dalšího lezce', 'Save video to device in background and ready timer for next climber', 'Video im Hintergrund aufs Gerät speichern & Timer freigeben')}
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>💾 Do zařízení</span>
+                      <span>💾 {pickLang(lang, 'Do zařízení', 'Save to device', 'Auf Gerät')}</span>
                     </button>
 
                     <button
                       type="button"
                       onClick={() => enqueueRunSaveAndReadyNext('share')}
                       className="px-2.5 py-1 rounded-xl bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors flex items-center gap-1 text-[11px] font-bold"
-                      title="Připravit na pozadí a sdílet na Google Disk či OneDrive"
+                      title={pickLang(lang, 'Připravit na pozadí a sdílet na Google Disk či OneDrive', 'Prepare in background and share to Google Drive or OneDrive', 'Im Hintergrund vorbereiten & auf Drive / OneDrive teilen')}
                     >
                       <Cloud className="w-3.5 h-3.5" />
-                      <span>☁️ Disk / OneDrive</span>
+                      <span>☁️ Drive / OneDrive</span>
                     </button>
 
                     <button
                       type="button"
                       onClick={() => setShowDeleteVideoConfirm(true)}
                       className="px-2 py-1 rounded-xl bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors flex items-center gap-1 text-[11px] font-bold"
-                      title="Smazat nahrané video"
+                      title={pickLang(lang, 'Smazat nahrané video', 'Delete recorded video', 'Aufgenommenes Video löschen')}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Smazat</span>
+                      <span className="hidden sm:inline">{pickLang(lang, 'Smazat', 'Delete', 'Löschen')}</span>
                     </button>
                   </div>
                 )}
@@ -6063,21 +7843,27 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                           className="absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1"
                         >
                           <div className="w-3.5 h-3.5 rounded-full bg-red-500 border-2 border-white shadow" />
-                          <span className="px-1 py-0.5 rounded bg-red-600/90 text-white text-[9px] font-black">Ruka</span>
+                          <span className="px-1 py-0.5 rounded bg-red-600/90 text-white text-[9px] font-black">
+                            {pickLang(lang, 'Ruka', 'Hand', 'Hand')}
+                          </span>
                         </div>
                         <div
                           style={{ left: `${sample.body.x}%`, top: `${sample.body.y}%` }}
                           className="absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1"
                         >
                           <div className="w-3.5 h-3.5 rounded-full bg-blue-500 border-2 border-white shadow" />
-                          <span className="px-1 py-0.5 rounded bg-blue-600/90 text-white text-[9px] font-black">Tělo</span>
+                          <span className="px-1 py-0.5 rounded bg-blue-600/90 text-white text-[9px] font-black">
+                            {pickLang(lang, 'Tělo', 'Body', 'Körper')}
+                          </span>
                         </div>
                         <div
                           style={{ left: `${sample.foot.x}%`, top: `${sample.foot.y}%` }}
                           className="absolute -translate-x-1/2 -translate-y-1/2 flex items-center gap-1"
                         >
                           <div className="w-3.5 h-3.5 rounded-full bg-emerald-500 border-2 border-white shadow" />
-                          <span className="px-1 py-0.5 rounded bg-emerald-600/90 text-white text-[9px] font-black">Noha</span>
+                          <span className="px-1 py-0.5 rounded bg-emerald-600/90 text-white text-[9px] font-black">
+                            {pickLang(lang, 'Noha', 'Foot', 'Fuß')}
+                          </span>
                         </div>
                       </div>
                     );
@@ -6150,13 +7936,13 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                               : 'text-slate-300'
                           }`}
                         >
-                          {(finishedRun.climberName || 'LEZEC').toUpperCase()} ·{' '}
+                          {(finishedRun.climberName || pickLang(lang, 'LEZEC', 'CLIMBER', 'KLETTERER')).toUpperCase()} ·{' '}
                           {finishedRun.routeCategory === 'adults_15m'
                             ? '15m'
                             : finishedRun.routeCategory === 'youth_u15'
                             ? '10m U15'
                             : '10m U13'}
-                          {isAtFinish ? ' · CÍL' : isPreStart ? ' · START' : ''}
+                          {isAtFinish ? ` · ${pickLang(lang, 'CÍL', 'FINISH', 'ZIEL')}` : isPreStart ? ' · START' : ''}
                         </div>
                         <div className="text-lg sm:text-xl font-mono font-black text-white tabular-nums leading-tight">
                           {formatted}
@@ -6168,7 +7954,9 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
 
               {/* Slow Motion Speed Controls */}
               <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-500 font-medium">Rychlost přehrávání:</span>
+                <span className="text-slate-500 font-medium">
+                  {pickLang(lang, 'Rychlost přehrávání:', 'Playback speed:', 'Wiedergabetempo:')}
+                </span>
                 <div className="flex items-center gap-1 p-0.5 bg-slate-100 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800">
                   {[
                     { spd: 0.25, label: '0.25x' },
@@ -6197,7 +7985,12 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     <div className="flex items-center gap-2">
                       <Cloud className="w-4 h-4 text-blue-500" />
                       <span className="font-bold text-xs text-slate-900 dark:text-white">
-                        Uložení videa na Google Disk nebo OneDrive
+                        {pickLang(
+                          lang,
+                          'Uložení videa na Google Disk nebo OneDrive',
+                          'Save video to Google Drive or OneDrive',
+                          'Video auf Google Drive oder OneDrive speichern'
+                        )}
                       </span>
                     </div>
                     <button
@@ -6210,7 +8003,12 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   </div>
 
                   <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                    Soubor videa si můžete stáhnout a jednoduše přetáhnout do svého privátního cloudového úložiště bez nutnosti sdílet své přihlašovací heslo:
+                    {pickLang(
+                      lang,
+                      'Soubor videa si můžete stáhnout a jednoduše přetáhnout do svého privátního cloudového úložiště bez nutnosti sdílet své přihlašovací heslo:',
+                      'Download the video file and drop it into your private cloud drive without sharing login credentials:',
+                      'Videodatei laden und einfach in Ihren privaten Cloud-Speicher ziehen:'
+                    )}
                   </p>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
@@ -6222,7 +8020,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     >
                       <div className="flex items-center gap-2">
                         <span className="text-base">📁</span>
-                        <span>Otevřít Google Disk</span>
+                        <span>{pickLang(lang, 'Otevřít Google Disk', 'Open Google Drive', 'Google Drive öffnen')}</span>
                       </div>
                       <ExternalLink className="w-3.5 h-3.5 text-slate-400 group-hover:text-blue-500" />
                     </a>
@@ -6235,7 +8033,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     >
                       <div className="flex items-center gap-2">
                         <span className="text-base">☁️</span>
-                        <span>Otevřít OneDrive</span>
+                        <span>{pickLang(lang, 'Otevřít OneDrive', 'Open OneDrive', 'OneDrive öffnen')}</span>
                       </div>
                       <ExternalLink className="w-3.5 h-3.5 text-slate-400 group-hover:text-blue-500" />
                     </a>
@@ -6248,14 +8046,14 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                       className="font-bold text-red-600 dark:text-red-400 hover:underline flex items-center gap-1"
                     >
                       <Download className="w-3 h-3" />
-                      <span>Stáhnout video do zařízení (.webm)</span>
+                      <span>{pickLang(lang, 'Stáhnout video do zařízení (.webm)', 'Download video to device (.webm)', 'Video auf Gerät laden (.webm)')}</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setShowCloudPicker(false)}
                       className="text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 font-medium"
                     >
-                      Hotovo
+                      {pickLang(lang, 'Hotovo', 'Done', 'Fertig')}
                     </button>
                   </div>
                 </div>

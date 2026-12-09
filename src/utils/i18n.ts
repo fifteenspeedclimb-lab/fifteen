@@ -172,7 +172,7 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     gate1: '1. úsek (5m)',
     gate2: '2. úsek (10m)',
     finishPad: 'Cílová deska',
-    falseStart: 'Ulilý start! Reakce pod 0,100 s',
+    falseStart: 'Ulitý start! Reakce pod 0,100 s',
     newPb: 'NOVÝ OSOBNÍ REKORD!',
     timerActive: 'ČASOMÍRA BĚŽÍ',
     tapToRecord: 'Zaznamenat',
@@ -522,6 +522,12 @@ export const TRANSLATIONS: Record<Language, Translations> = {
     phoneModalTitle: 'Fifteen auf dem Smartphone nutzen',
   },
 };
+
+export function pickLang<T>(lang: Language, cs: T, en: T, de?: T): T {
+  if (lang === 'cs') return cs;
+  if (lang === 'de') return de ?? en;
+  return en;
+}
 
 const LANG_STORAGE_KEY = 'fifteen_lang_v1';
 

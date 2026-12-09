@@ -25,7 +25,7 @@ import {
   clearAllRuns
 } from '../utils/storage';
 import { RouteCategory, SpeedRun } from '../types/climbing';
-import { Language } from '../utils/i18n';
+import { Language, pickLang } from '../utils/i18n';
 import { FifteenAppIcon } from './FifteenLogo';
 
 interface AuthModalProps {
@@ -114,9 +114,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setProfiles(getAllProfiles());
     onProfileUpdated(switched);
     showToast(
-      lang === 'cs'
-        ? `Aktivní lezec: ${switched.name}`
-        : `Active climber: ${switched.name}`
+      pickLang(
+        lang,
+        `Aktivní lezec: ${switched.name}`,
+        `Active climber: ${switched.name}`,
+        `Aktiver Kletterer: ${switched.name}`
+      )
     );
   };
 
@@ -129,10 +132,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
     const updated: UserProfile = {
       ...activeProfile,
-      name: nameInput.trim() || `Lezec ${profiles.findIndex((p) => p.id === activeProfile.id) + 1}`,
+      name:
+        nameInput.trim() ||
+        `${pickLang(lang, 'Lezec', 'Climber', 'Kletterer')} ${profiles.findIndex((p) => p.id === activeProfile.id) + 1}`,
       email: emailInput.trim(),
       homeGym: homeGymInput.trim(),
-      nationality: country.nameCs,
+      nationality: lang === 'cs' ? country.nameCs : country.nameEn,
       nationalityCode: country.code,
       flagEmoji: country.flag,
       gender: genderInput,
@@ -150,7 +155,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setProfiles(getAllProfiles());
     onProfileUpdated(updated);
     setViewMode('switcher');
-    showToast(lang === 'cs' ? 'Profil byl úspěšně uložen!' : 'Profile saved successfully!');
+    showToast(
+      pickLang(
+        lang,
+        'Profil byl úspěšně uložen!',
+        'Profile saved successfully!',
+        'Profil erfolgreich gespeichert!'
+      )
+    );
   };
 
   // Create a brand new climber profile
@@ -161,10 +173,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     const goalNum = parseFloat(targetGoalInput);
 
     const newProfile = createProfile({
-      name: nameInput.trim() || `Lezec ${profiles.length + 1}`,
+      name: nameInput.trim() || `${pickLang(lang, 'Lezec', 'Climber', 'Kletterer')} ${profiles.length + 1}`,
       email: emailInput.trim(),
       homeGym: homeGymInput.trim(),
-      nationality: country.nameCs,
+      nationality: lang === 'cs' ? country.nameCs : country.nameEn,
       nationalityCode: country.code,
       flagEmoji: country.flag,
       gender: genderInput,
@@ -179,13 +191,20 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setActiveProfile(newProfile);
     onProfileUpdated(newProfile);
     setViewMode('switcher');
-    showToast(lang === 'cs' ? `Vytvořen nový profil: ${newProfile.name}` : `Created climber: ${newProfile.name}`);
+    showToast(
+      pickLang(
+        lang,
+        `Vytvořen nový profil: ${newProfile.name}`,
+        `Created climber: ${newProfile.name}`,
+        `Neues Profil erstellt: ${newProfile.name}`
+      )
+    );
   };
 
   // Open Create Form
   const handleOpenCreate = () => {
     const nextNum = profiles.length + 1;
-    setNameInput(`Lezec ${nextNum}`);
+    setNameInput(`${pickLang(lang, 'Lezec', 'Climber', 'Kletterer')} ${nextNum}`);
     setEmailInput('');
     setHomeGymInput('');
     setNationalityCode('CZE');
@@ -206,7 +225,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setActiveProfile(current);
     onProfileUpdated(current);
     setProfileToDelete(null);
-    showToast(lang === 'cs' ? 'Profil byl smazán.' : 'Profile deleted.');
+    showToast(pickLang(lang, 'Profil byl smazán.', 'Profile deleted.', 'Profil gelöscht.'));
   };
 
   // Clear runs
@@ -214,7 +233,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     const updatedRuns = clearAllRuns();
     onRunsChanged(updatedRuns);
     setConfirmClearRuns(false);
-    showToast(lang === 'cs' ? 'Historie pokusů byla vymazána.' : 'All runs cleared.');
+    showToast(
+      pickLang(
+        lang,
+        'Historie pokusů byla vymazána.',
+        'All runs cleared.',
+        'Alle Läufe wurden gelöscht.'
+      )
+    );
   };
 
   return (
@@ -227,19 +253,32 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <div>
               <h2 className="font-display font-black text-xl text-slate-950 dark:text-white leading-tight">
                 {viewMode === 'create'
-                  ? 'Vytvoření nového lezce'
+                  ? pickLang(lang, 'Vytvoření nového lezce', 'Create New Climber', 'Neuen Kletterer erstellen')
                   : viewMode === 'edit'
-                  ? 'Úprava profilu lezce'
-                  : 'Profily lezců a přepínač'}
+                  ? pickLang(lang, 'Úprava profilu lezce', 'Edit Climber Profile', 'Kletterer-Profil bearbeiten')
+                  : pickLang(lang, 'Profily lezců a přepínač', 'Climber Profiles & Switcher', 'Kletterer-Profile & Wechsel')}
               </h2>
               <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider">
-                {profiles.length} {profiles.length === 1 ? 'účet' : profiles.length < 5 ? 'účty' : 'účtů'}
+                {profiles.length}{' '}
+                {lang === 'cs'
+                  ? profiles.length === 1
+                    ? 'účet'
+                    : profiles.length < 5
+                    ? 'účty'
+                    : 'účtů'
+                  : lang === 'de'
+                  ? profiles.length === 1
+                    ? 'Konto'
+                    : 'Konten'
+                  : profiles.length === 1
+                  ? 'account'
+                  : 'accounts'}
               </span>
             </div>
           </div>
           <button
             onClick={onClose}
-            aria-label="Zavřít"
+            aria-label={pickLang(lang, 'Zavřít', 'Close', 'Schließen')}
             className="w-8 h-8 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-900 dark:hover:text-white text-base font-bold transition-colors"
           >
             <X className="w-5 h-5" />
@@ -258,7 +297,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             }`}
           >
             <Users className="w-3.5 h-3.5" />
-            <span>Přepnout lezce</span>
+            <span>{pickLang(lang, 'Přepnout lezce', 'Switch Climber', 'Kletterer wechseln')}</span>
           </button>
           <button
             type="button"
@@ -270,7 +309,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             }`}
           >
             <Edit2 className="w-3.5 h-3.5" />
-            <span>Upravit profil</span>
+            <span>{pickLang(lang, 'Upravit profil', 'Edit Profile', 'Profil bearbeiten')}</span>
           </button>
         </div>
 
@@ -286,7 +325,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           <div className="space-y-3">
             <div className="flex items-center justify-between text-xs">
               <span className="font-bold text-slate-500 uppercase tracking-wider text-[11px]">
-                Zvolte aktivního lezce pro měření a rozbor:
+                {pickLang(
+                  lang,
+                  'Zvolte aktivního lezce pro měření a rozbor:',
+                  'Select active climber for timing & analysis:',
+                  'Aktiven Kletterer für Zeitmessung & Analyse wählen:'
+                )}
               </span>
               <button
                 type="button"
@@ -294,7 +338,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 className="px-2.5 py-1 bg-red-600 hover:bg-red-500 text-white rounded-xl font-bold flex items-center gap-1 text-[11px] shadow-sm transition-colors"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>+ Nový lezec</span>
+                <span>{pickLang(lang, '+ Nový lezec', '+ New Climber', '+ Neuer Kletterer')}</span>
               </button>
             </div>
 
@@ -335,7 +379,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                           <span className="text-base shrink-0">{prof.flagEmoji || '🇨🇿'}</span>
                           {isActive && (
                             <span className="px-1.5 py-0.2 rounded-full text-[9px] font-black uppercase tracking-wider bg-red-600 text-white shrink-0">
-                              Aktivní
+                              {pickLang(lang, 'Aktivní', 'Active', 'Aktiv')}
                             </span>
                           )}
                         </div>
@@ -345,10 +389,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                               ? '10m U15'
                               : prof.defaultCategory === 'youth_u13'
                               ? '10m U13'
-                              : '15m Dospělí'}
+                              : pickLang(lang, '15m Dospělí', '15m Adults', '15m Erw.')}
                           </span>
                           <span>•</span>
-                          <span className="truncate">{prof.homeGym || 'Stěna nevyplněna'}</span>
+                          <span className="truncate">{prof.homeGym || pickLang(lang, 'Stěna nevyplněna', 'No home gym', 'Keine Halle')}</span>
                           <span>•</span>
                           <span className="font-mono font-bold text-slate-700 dark:text-slate-300 shrink-0">
                             PB: {prof.personalBest > 0 ? `${prof.personalBest.toFixed(2)}s` : '—'}
@@ -365,7 +409,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                           handleStartEdit(prof);
                         }}
                         className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors"
-                        title="Upravit tento profil"
+                        title={pickLang(lang, 'Upravit tento profil', 'Edit this profile', 'Dieses Profil bearbeiten')}
                       >
                         <Edit2 className="w-3.5 h-3.5" />
                       </button>
@@ -375,7 +419,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                           type="button"
                           onClick={() => setProfileToDelete(prof.id)}
                           className="p-2 rounded-xl text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-950/40 transition-colors"
-                          title="Smazat profil"
+                          title={pickLang(lang, 'Smazat profil', 'Delete profile', 'Profil löschen')}
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
@@ -390,7 +434,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             {profileToDelete && (
               <div className="p-3.5 rounded-2xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 space-y-2 animate-in fade-in">
                 <span className="text-xs font-bold text-red-600 dark:text-red-300 block">
-                  Opravdu smazat profil {profiles.find((p) => p.id === profileToDelete)?.name}?
+                  {pickLang(
+                    lang,
+                    `Opravdu smazat profil ${profiles.find((p) => p.id === profileToDelete)?.name}?`,
+                    `Delete profile ${profiles.find((p) => p.id === profileToDelete)?.name}?`,
+                    `Profil ${profiles.find((p) => p.id === profileToDelete)?.name} wirklich löschen?`
+                  )}
                 </span>
                 <div className="flex items-center gap-2 text-xs font-bold">
                   <button
@@ -398,14 +447,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     onClick={() => handleDeleteProfile(profileToDelete)}
                     className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl transition-colors"
                   >
-                    Ano, smazat
+                    {pickLang(lang, 'Ano, smazat', 'Yes, delete', 'Ja, löschen')}
                   </button>
                   <button
                     type="button"
                     onClick={() => setProfileToDelete(null)}
                     className="px-3 py-1.5 bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded-xl"
                   >
-                    Zrušit
+                    {pickLang(lang, 'Zrušit', 'Cancel', 'Abbrechen')}
                   </button>
                 </div>
               </div>
@@ -413,7 +462,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
             {/* Clear Runs Section */}
             <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
-              <span className="text-slate-500">Historie naměřených časů:</span>
+              <span className="text-slate-500">
+                {pickLang(lang, 'Historie naměřených časů:', 'Recorded times history:', 'Verlauf der gemessenen Zeiten:')}
+              </span>
               {confirmClearRuns ? (
                 <div className="flex items-center gap-1.5">
                   <button
@@ -421,14 +472,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     onClick={handleClearRuns}
                     className="px-2.5 py-1 bg-red-600 text-white rounded-lg font-bold"
                   >
-                    Vymazat vše
+                    {pickLang(lang, 'Vymazat vše', 'Clear all', 'Alles löschen')}
                   </button>
                   <button
                     type="button"
                     onClick={() => setConfirmClearRuns(false)}
                     className="px-2 py-1 bg-slate-200 dark:bg-slate-800 rounded-lg text-slate-700 dark:text-slate-300"
                   >
-                    Zpět
+                    {pickLang(lang, 'Zpět', 'Back', 'Zurück')}
                   </button>
                 </div>
               ) : (
@@ -437,7 +488,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   onClick={() => setConfirmClearRuns(true)}
                   className="text-slate-400 hover:text-red-600 underline font-medium"
                 >
-                  Smazat všechny pokusy
+                  {pickLang(lang, 'Smazat všechny pokusy', 'Delete all runs', 'Alle Läufe löschen')}
                 </button>
               )}
             </div>
@@ -453,14 +504,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             {/* Name & Flag */}
             <div>
               <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                Jméno lezce *
+                {pickLang(lang, 'Jméno lezce *', 'Climber Name *', 'Name des Kletterers *')}
               </label>
               <div className="relative">
                 <User className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   required
-                  placeholder="např. Jakub, Adam, Eliška..."
+                  placeholder={pickLang(lang, 'např. Jakub, Adam, Eliška...', 'e.g. Alex, Sam, Maya...', 'z. B. Lukas, Anna...')}
                   value={nameInput}
                   onChange={(e) => setNameInput(e.target.value)}
                   className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-xs font-medium focus:ring-2 focus:ring-red-500 outline-none"
@@ -471,7 +522,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             {/* Nationality & Flag Picker */}
             <div>
               <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                Národnost a vlajka
+                {pickLang(lang, 'Národnost a vlajka', 'Nationality & Flag', 'Nationalität & Flagge')}
               </label>
               <div className="relative">
                 <Globe className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -482,7 +533,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 >
                   {SPEED_COUNTRIES.map((c) => (
                     <option key={c.code} value={c.code}>
-                      {c.flag} {c.nameCs} ({c.code})
+                      {c.flag} {lang === 'cs' ? c.nameCs : c.nameEn} ({c.code})
                     </option>
                   ))}
                 </select>
@@ -492,7 +543,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             {/* Avatar Color Picker */}
             <div>
               <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                Barva odznaku lezce
+                {pickLang(lang, 'Barva odznaku lezce', 'Climber Badge Color', 'Profilfarbe')}
               </label>
               <div className="flex items-center gap-2">
                 {AVATAR_COLORS.map((col) => (
@@ -514,11 +565,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             {/* Route Category Picker (15m Dospělí / 10m U15 / 10m U13) */}
             <div>
               <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                Kategorie lezce (délka tratě)
+                {pickLang(lang, 'Kategorie lezce (délka tratě)', 'Climber Category (Route)', 'Kletterer-Kategorie (Strecke)')}
               </label>
               <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-bold">
                 {[
-                  { id: 'adults_15m' as RouteCategory, label: '15m Dospělí' },
+                  { id: 'adults_15m' as RouteCategory, label: pickLang(lang, '15m Dospělí', '15m Adults', '15m Erw.') },
                   { id: 'youth_u15' as RouteCategory, label: '10m U15' },
                   { id: 'youth_u13' as RouteCategory, label: '10m U13' },
                 ].map((cat) => (
@@ -542,7 +593,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <div>
                 <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                  Domácí stěna
+                  {pickLang(lang, 'Domácí stěna', 'Home Gym', 'Heimathalle')}
                 </label>
                 <div className="relative">
                   <MapPin className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -558,7 +609,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
               <div>
                 <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                  Kategorie pohlaví
+                  {pickLang(lang, 'Kategorie pohlaví', 'Gender Category', 'Kategorie')}
                 </label>
                 <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-100 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800 text-xs font-bold">
                   <button
@@ -570,7 +621,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
-                    Muži
+                    {pickLang(lang, 'Muži', 'Men', 'Herren')}
                   </button>
                   <button
                     type="button"
@@ -581,7 +632,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                         : 'text-slate-600 dark:text-slate-400'
                     }`}
                   >
-                    Ženy
+                    {pickLang(lang, 'Ženy', 'Women', 'Damen')}
                   </button>
                 </div>
               </div>
@@ -591,7 +642,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                  Cílový čas (s)
+                  {pickLang(lang, 'Cílový čas (s)', 'Target Time (s)', 'Zielzeit (s)')}
                 </label>
                 <div className="relative">
                   <Flame className="w-4 h-4 text-amber-500 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -608,14 +659,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
               <div>
                 <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                  Osobní rekord (PB)
+                  {pickLang(lang, 'Osobní rekord (PB)', 'Personal Best (PB)', 'Persönliche Bestzeit (PB)')}
                 </label>
                 <div className="relative">
                   <Trophy className="w-4 h-4 text-yellow-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="number"
                     step="0.001"
-                    placeholder="Neměřen"
+                    placeholder={pickLang(lang, 'Neměřen', 'Not set', 'Nicht gemessen')}
                     value={personalBestInput}
                     onChange={(e) => setPersonalBestInput(e.target.value)}
                     className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-xs font-mono font-bold focus:ring-2 focus:ring-red-500 outline-none"
@@ -627,17 +678,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             {/* Favorite Beta */}
             <div>
               <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                Preferovaná sekvence (Beta)
+                {pickLang(lang, 'Preferovaná sekvence (Beta)', 'Preferred Sequence (Beta)', 'Bevorzugte Beta')}
               </label>
               <select
                 value={favoriteBeta}
                 onChange={(e) => setFavoriteBeta(e.target.value as any)}
                 className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-xs font-medium focus:ring-2 focus:ring-red-500 outline-none cursor-pointer"
               >
-                <option value="standard">Standardní sekvence (IFSC klasika)</option>
-                <option value="tomoa-skip">Tomoa Skip (přeskočení chytu 4)</option>
-                <option value="modern-dyno">Moderní dyno skok</option>
-                <option value="youth-flow">Mládežnický plynulý styl (U15/U13)</option>
+                <option value="standard">{pickLang(lang, 'Standardní sekvence (IFSC klasika)', 'Standard Sequence (IFSC Classic)', 'Standard-Beta (IFSC Klassisch)')}</option>
+                <option value="tomoa-skip">{pickLang(lang, 'Tomoa Skip (přeskočení chytu 4)', 'Tomoa Skip (Hold 4 Skip)', 'Tomoa Skip (Griff 4 auslassen)')}</option>
+                <option value="modern-dyno">{pickLang(lang, 'Moderní dyno skok', 'Modern Dyno Jump', 'Moderner Dyno-Sprung')}</option>
+                <option value="youth-flow">{pickLang(lang, 'Mládežnický plynulý styl (U15/U13)', 'Youth Smooth Flow (U15/U13)', 'Jugend Flow-Stil (U15/U13)')}</option>
               </select>
             </div>
 
@@ -648,14 +699,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 onClick={() => setViewMode('switcher')}
                 className="px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-bold transition-colors"
               >
-                Zpět na seznam
+                {pickLang(lang, 'Zpět na seznam', 'Back to list', 'Zurück zur Liste')}
               </button>
               <button
                 type="submit"
                 className="px-5 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm transition-colors"
               >
                 <Check className="w-3.5 h-3.5" />
-                <span>{viewMode === 'create' ? 'Vytvořit lezce' : 'Uložit změny'}</span>
+                <span>
+                  {viewMode === 'create'
+                    ? pickLang(lang, 'Vytvořit lezce', 'Create Climber', 'Kletterer erstellen')
+                    : pickLang(lang, 'Uložit změny', 'Save Changes', 'Änderungen speichern')}
+                </span>
               </button>
             </div>
           </form>

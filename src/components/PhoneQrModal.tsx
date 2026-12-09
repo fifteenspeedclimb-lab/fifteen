@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Smartphone, QrCode, Copy, Check, ExternalLink, Camera, Wifi, Volume2, Shield } from 'lucide-react';
-import { Language, TRANSLATIONS } from '../utils/i18n';
+import { Language, TRANSLATIONS, pickLang } from '../utils/i18n';
 
 interface PhoneQrModalProps {
   onClose: () => void;
@@ -50,7 +50,7 @@ export const PhoneQrModal: React.FC<PhoneQrModalProps> = ({ onClose, lang }) => 
           </div>
           <button
             onClick={onClose}
-            aria-label="Zavřít"
+            aria-label={pickLang(lang, 'Zavřít', 'Close', 'Schließen')}
             className="w-8 h-8 rounded-full flex items-center justify-center text-slate-400 hover:text-slate-900 dark:hover:text-white"
           >
             ✕
@@ -93,11 +93,15 @@ export const PhoneQrModal: React.FC<PhoneQrModalProps> = ({ onClose, lang }) => 
               />
               <button
                 onClick={copyToClipboard}
-                title="Kopírovat odkaz"
+                title={pickLang(lang, 'Kopírovat odkaz', 'Copy link', 'Link kopieren')}
                 className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-bold shrink-0 transition-colors flex items-center gap-1 active:scale-95"
               >
                 {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copied ? (lang === 'cs' ? 'Zkopírováno' : 'Copied') : (lang === 'cs' ? 'Kopírovat' : 'Copy')}</span>
+                <span>
+                  {copied
+                    ? pickLang(lang, 'Zkopírováno', 'Copied', 'Kopiert')
+                    : pickLang(lang, 'Kopírovat', 'Copy', 'Kopieren')}
+                </span>
               </button>
             </div>
           </div>
@@ -117,54 +121,60 @@ export const PhoneQrModal: React.FC<PhoneQrModalProps> = ({ onClose, lang }) => 
             <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200/80 dark:border-slate-800 space-y-1">
               <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
                 <Camera className="w-4 h-4 text-red-600" />
-                <span>1. Povolte kameru & mikrofon</span>
+                <span>{pickLang(lang, '1. Povolte kameru & mikrofon', '1. Allow Camera & Mic', '1. Kamera & Mikrofon erlauben')}</span>
               </div>
               <p className="text-[11px] text-slate-500 leading-normal">
-                {lang === 'cs'
-                  ? 'Prohlížeč požádá o povolení – umožní optické měření startu a cíle.'
-                  : lang === 'de'
-                  ? 'Browser-Berechtigung für optische Start/Ziel-Erkennung erteilen.'
-                  : 'Grant browser permissions for automatic start/finish detection.'}
+                {pickLang(
+                  lang,
+                  'Prohlížeč požádá o povolení – umožní optické měření startu a cíle.',
+                  'Grant browser permissions for automatic start/finish detection.',
+                  'Browser-Berechtigung für optische Start/Ziel-Erkennung erteilen.'
+                )}
               </p>
             </div>
 
             <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200/80 dark:border-slate-800 space-y-1">
               <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
                 <Smartphone className="w-4 h-4 text-amber-500" />
-                <span>2. Instalace na mobil & APK</span>
+                <span>{pickLang(lang, '2. Instalace na mobil & APK', '2. Install App & APK', '2. App-Installation & APK')}</span>
               </div>
               <p className="text-[11px] text-slate-500 leading-normal">
-                {lang === 'cs'
-                  ? 'V Chrome klepněte na 3 tečky → „Nainstalovat aplikaci“ (funguje okamžitě jako nativní APK). Pro samostatný instalační soubor .apk vložte odkaz do pwabuilder.com.'
-                  : 'In Chrome tap 3 dots → “Install app” (acts like native APK). For standalone .apk file, use pwabuilder.com.'}
+                {pickLang(
+                  lang,
+                  'V Chrome klepněte na 3 tečky → „Nainstalovat aplikaci“ (funguje okamžitě jako nativní APK). Pro samostatný instalační soubor .apk vložte odkaz do pwabuilder.com.',
+                  'In Chrome tap 3 dots → “Install app” (acts like native APK). For standalone .apk file, use pwabuilder.com.',
+                  'In Chrome auf 3 Punkte tippen → „App installieren“ (wie native APK). Für eine .apk-Datei pwabuilder.com nutzen.'
+                )}
               </p>
             </div>
 
             <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200/80 dark:border-slate-800 space-y-1">
               <div className="flex items-center gap-1.5 font-bold text-slate-950 dark:text-white">
                 <Volume2 className="w-4 h-4 text-emerald-500" />
-                <span>3. Zvuk a sluchátka</span>
+                <span>{pickLang(lang, '3. Zvuk a sluchátka', '3. Audio & Headphones', '3. Ton & Kopfhörer')}</span>
               </div>
               <p className="text-[11px] text-slate-500 leading-normal">
-                {lang === 'cs'
-                  ? 'Zapněte hlasitost pro oficiální IFSC tóny nebo nasaďte bezdrátová sluchátka pro Ghost režim.'
-                  : lang === 'de'
-                  ? 'Lautstärke für IFSC-Pieptöne oder Kopfhörer für Ghost-Pacer.'
-                  : 'Turn up volume for IFSC start beeps or use earbuds for Ghost pacer.'}
+                {pickLang(
+                  lang,
+                  'Zapněte hlasitost pro oficiální IFSC tóny nebo nasaďte bezdrátová sluchátka pro Ghost režim.',
+                  'Turn up volume for IFSC start beeps or use earbuds for Ghost pacer.',
+                  'Lautstärke für IFSC-Pieptöne oder Kopfhörer für Ghost-Pacer aktivieren.'
+                )}
               </p>
             </div>
 
             <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200/80 dark:border-slate-800 space-y-1">
               <div className="flex items-center gap-1.5 font-bold text-slate-950 dark:text-white">
                 <Shield className="w-4 h-4 text-blue-500" />
-                <span>4. Poloha telefonu</span>
+                <span>{pickLang(lang, '4. Poloha telefonu', '4. Phone Position', '4. Handy-Position')}</span>
               </div>
               <p className="text-[11px] text-slate-500 leading-normal">
-                {lang === 'cs'
-                  ? 'Opřete telefon o batoh nebo žíněnku 2–3 metry od stěny tak, aby zabíral startovní zónu.'
-                  : lang === 'de'
-                  ? 'Handy 2–3 m vor die Wand stellen mit Sicht auf den Startbereich.'
-                  : 'Prop phone 2–3m away facing the start pad.'}
+                {pickLang(
+                  lang,
+                  'Opřete telefon o batoh nebo žíněnku 2–3 metry od stěny tak, aby zabíral startovní zónu.',
+                  'Prop phone 2–3m away facing the start pad.',
+                  'Handy 2–3 m vor die Wand stellen mit Sicht auf den Startbereich.'
+                )}
               </p>
             </div>
           </div>
