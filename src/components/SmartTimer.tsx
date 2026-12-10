@@ -38,9 +38,14 @@ import {
   Zap,
   Users,
   ChevronDown,
-  UserPlus,
+  ChevronsUpDown,
   Loader2,
-  Headphones
+  Headphones,
+  Wrench,
+  HelpCircle,
+  ChevronLeft,
+  ChevronRight,
+  Edit3
 } from 'lucide-react';
 import {
   playIFSCPrepTone,
@@ -71,7 +76,6 @@ import {
   getUserProfile,
   getAllProfiles,
   setActiveProfileId,
-  createProfile,
   updateRunVideo,
   removeRunVideo,
   deleteRun,
@@ -84,6 +88,7 @@ import {
   DEFAULT_WALL_SEGMENT_CONFIG,
   getWallSegmentConfig,
   saveWallSegmentConfig,
+  computeSplitsForTime,
 } from '../utils/storage';
 import {
   saveVideoToVault,
@@ -111,6 +116,8 @@ export const DEFAULT_CATEGORY_CALIBRATIONS: Record<RouteCategory, CategoryCalibr
 
 const CALIBRATION_STORAGE_KEY = 'fifteen_zone_calibrations_v3';
 const SCANNED_SOUND_STORAGE_KEY = 'fifteen_scanned_sound_profile_v1';
+const CAMERA_GUIDE_SEEN_KEY = 'fifteen_camera_guide_seen_v1';
+const WELCOME_GUIDE_SEEN_KEY = 'fifteen_welcome_seen_v1';
 
 export interface ScannedSoundProfile {
   ambientRms: number;
@@ -178,10 +185,11 @@ interface SmartTimerProps {
   onRunFinished: (run: SpeedRun) => void;
   onOpenAnalysis: (run: SpeedRun) => void;
   currentCategory: RouteCategory;
-  onSelectCategory: (cat: RouteCategory) => void;
+  onSelectCategory?: (cat: RouteCategory) => void;
   lang: Language;
   userProfile?: UserProfile;
   appSettings?: AppSettings;
+  onUpdateAppSettings?: (settings: AppSettings) => void;
   soloConfig?: SoloGhostConfig;
   onSoloConfigChange?: (config: SoloGhostConfig) => void;
   soloLaunchNonce?: number;
@@ -189,10 +197,11 @@ interface SmartTimerProps {
   onWallSegmentChange?: (config: WallSegmentConfig) => void;
   segmentLaunchNonce?: number;
   onProfileSwitched?: (profile: UserProfile) => void;
+  onOpenGhostTab?: () => void;
   onDeleteRun?: (runId: string) => void;
 }
 
-type StartMode = 'ifsc_countdown' | 'camera_motion' | 'sound_trigger' | 'manual';
+type StartMode = 'ifsc_countdown' | 'camera_motion' | 'sound_trigger' | 'manual' | 'manual_entry';
 type CountdownState = 'idle' | 'marks' | 'ready' | 'beeps' | 'armed' | 'started';
 
 interface TrackedPoint {
@@ -242,14 +251,406 @@ const POSE_BONE_PAIRS: [number, number][] = [
   [28, 32],
 ];
 
+const CYLINDER_PITCH = 26;
+
+interface SwipeDismissibleProps {
+  onDismiss: () => void;
+  className?: string;
+  children: React.ReactNode;
+}
+
+const SwipeDismissible: React.FC<SwipeDismissibleProps> = ({ onDismiss, className = '', children }) => {
+  const [dragX, setDragX] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const startRef = useRef<{ x: number; y: number; active: boolean; lockedAxis: 'x' | 'y' | null }>({
+    x: 0,
+    y: 0,
+    active: false,
+    lockedAxis: null,
+  });
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('video, input, select, textarea, [data-no-swipe="true"]')) return;
+    startRef.current = { x: e.clientX, y: e.clientY, active: true, lockedAxis: null };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!startRef.current.active) return;
+    const dx = e.clientX - startRef.current.x;
+    const dy = e.clientY - startRef.current.y;
+    if (!startRef.current.lockedAxis) {
+      if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.15) {
+        startRef.current.lockedAxis = 'x';
+        setDragging(true);
+      } else if (Math.abs(dy) > 10) {
+        startRef.current.lockedAxis = 'y';
+        startRef.current.active = false;
+        return;
+      }
+    }
+    if (startRef.current.lockedAxis === 'x') {
+      setDragX(dx);
+    }
+  };
+
+  const finishDrag = () => {
+    if (!startRef.current.active && !dragging) return;
+    startRef.current.active = false;
+    startRef.current.lockedAxis = null;
+    setDragging(false);
+    if (Math.abs(dragX) >= 60) {
+      setDragX(dragX > 0 ? 280 : -280);
+      setTimeout(() => {
+        onDismiss();
+      }, 120);
+    } else {
+      setDragX(0);
+    }
+  };
+
+  return (
+    <div
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={finishDrag}
+      onPointerCancel={finishDrag}
+      style={{
+        transform: dragX !== 0 ? `translateX(${dragX}px)` : undefined,
+        opacity: dragX !== 0 ? Math.max(0.15, 1 - Math.abs(dragX) / 160) : 1,
+      }}
+      className={`${dragging ? 'transition-none touch-none' : 'transition-all duration-150 touch-pan-y'} ${className}`}
+    >
+      {children}
+    </div>
+  );
+};
+
+interface ClimberCylinderRollerProps {
+  profiles: UserProfile[];
+  activeProfile: UserProfile;
+  disabled?: boolean;
+  flash?: boolean;
+  lang: Language;
+  darkOverlay?: boolean;
+  className?: string;
+  onStep: (delta: 1 | -1) => void;
+}
+
+const ClimberCylinderRoller: React.FC<ClimberCylinderRollerProps> = ({
+  profiles,
+  activeProfile,
+  disabled = false,
+  flash = false,
+  lang,
+  darkOverlay = false,
+  className = '',
+  onStep,
+}) => {
+  const [dragY, setDragY] = useState<number>(0);
+  const [isDragging, setIsDragging] = useState<boolean>(false);
+  const [isAutoRolling, setIsAutoRolling] = useState<boolean>(false);
+  const [skipAnim, setSkipAnim] = useState<boolean>(false);
+
+  const onStepRef = useRef(onStep);
+  onStepRef.current = onStep;
+
+  const gestureRef = useRef<{
+    active: boolean;
+    startY: number;
+    lastStepY: number;
+    didDrag: boolean;
+    didAutoRoll: boolean;
+    holdTimer: number | null;
+    rollInterval: number | null;
+  }>({
+    active: false,
+    startY: 0,
+    lastStepY: 0,
+    didDrag: false,
+    didAutoRoll: false,
+    holdTimer: null,
+    rollInterval: null,
+  });
+
+  const activeIdx = Math.max(
+    0,
+    profiles.findIndex((p) => p.id === activeProfile.id)
+  );
+  const hasMultiple = profiles.length > 1;
+  const prevProfile = hasMultiple ? profiles[(activeIdx - 1 + profiles.length) % profiles.length] : null;
+  const nextProfile = hasMultiple ? profiles[(activeIdx + 1) % profiles.length] : null;
+
+  const stopAutoTimers = useCallback(() => {
+    if (gestureRef.current.holdTimer !== null) {
+      window.clearTimeout(gestureRef.current.holdTimer);
+      gestureRef.current.holdTimer = null;
+    }
+    if (gestureRef.current.rollInterval !== null) {
+      window.clearInterval(gestureRef.current.rollInterval);
+      gestureRef.current.rollInterval = null;
+    }
+    setIsAutoRolling(false);
+  }, []);
+
+  useEffect(() => {
+    return () => stopAutoTimers();
+  }, [stopAutoTimers]);
+
+  const animateCylinderStep = useCallback(
+    (delta: 1 | -1) => {
+      setSkipAnim(true);
+      setDragY(delta * CYLINDER_PITCH);
+      onStepRef.current(delta);
+      try {
+        navigator.vibrate?.(8);
+      } catch {
+        // ignore
+      }
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          setSkipAnim(false);
+          setDragY(0);
+        });
+      });
+    },
+    []
+  );
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (disabled) return;
+    stopAutoTimers();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+    gestureRef.current = {
+      active: true,
+      startY: e.clientY,
+      lastStepY: e.clientY,
+      didDrag: false,
+      didAutoRoll: false,
+      holdTimer: window.setTimeout(() => {
+        if (!gestureRef.current.active || gestureRef.current.didDrag) return;
+        gestureRef.current.didAutoRoll = true;
+        setIsAutoRolling(true);
+        animateCylinderStep(1);
+        gestureRef.current.rollInterval = window.setInterval(() => {
+          if (!gestureRef.current.active) return;
+          animateCylinderStep(1);
+        }, 520);
+      }, 300),
+      rollInterval: null,
+    };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (disabled || !gestureRef.current.active) return;
+    const totalDy = e.clientY - gestureRef.current.startY;
+    if (!gestureRef.current.didDrag && Math.abs(totalDy) >= 6) {
+      gestureRef.current.didDrag = true;
+      stopAutoTimers();
+      setIsDragging(true);
+    }
+    if (!gestureRef.current.didDrag) return;
+
+    const STEP_PX = 20;
+    let deltaY = e.clientY - gestureRef.current.lastStepY;
+
+    if (hasMultiple) {
+      while (deltaY <= -STEP_PX) {
+        gestureRef.current.lastStepY -= STEP_PX;
+        deltaY = e.clientY - gestureRef.current.lastStepY;
+        onStepRef.current(1);
+        try {
+          navigator.vibrate?.(8);
+        } catch {
+          // ignore
+        }
+      }
+      while (deltaY >= STEP_PX) {
+        gestureRef.current.lastStepY += STEP_PX;
+        deltaY = e.clientY - gestureRef.current.lastStepY;
+        onStepRef.current(-1);
+        try {
+          navigator.vibrate?.(8);
+        } catch {
+          // ignore
+        }
+      }
+      setSkipAnim(true);
+      setDragY(Math.max(-CYLINDER_PITCH, Math.min(CYLINDER_PITCH, deltaY * 1.15)));
+    } else {
+      setSkipAnim(true);
+      setDragY(Math.max(-8, Math.min(8, deltaY * 0.35)));
+    }
+  };
+
+  const handlePointerUpOrCancel = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!gestureRef.current.active) return;
+    const wasDrag = gestureRef.current.didDrag;
+    const wasAutoRoll = gestureRef.current.didAutoRoll;
+    gestureRef.current.active = false;
+    stopAutoTimers();
+    setIsDragging(false);
+    setSkipAnim(false);
+    setDragY(0);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+    if (!wasDrag && !wasAutoRoll && !disabled && e.type === 'pointerup') {
+      animateCylinderStep(1);
+    }
+  };
+
+  const cylinderRows = hasMultiple
+    ? [
+        { offset: -1, item: prevProfile },
+        { offset: 0, item: activeProfile },
+        { offset: 1, item: nextProfile },
+      ]
+    : [{ offset: 0, item: activeProfile }];
+
+  const isRolling = isDragging || isAutoRolling || dragY !== 0;
+
+  return (
+    <div
+      role="button"
+      tabIndex={disabled ? -1 : 0}
+      aria-disabled={disabled}
+      onKeyDown={(e) => {
+        if (disabled) return;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          animateCylinderStep(1);
+        } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+          e.preventDefault();
+          animateCylinderStep(-1);
+        }
+      }}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUpOrCancel}
+      onPointerCancel={handlePointerUpOrCancel}
+      onWheel={(e) => {
+        if (disabled) return;
+        e.preventDefault();
+        animateCylinderStep(e.deltaY > 0 ? 1 : -1);
+      }}
+      title={pickLang(
+        lang,
+        'Posun nahoru/dolů nebo podržením otáčejte válec lezců',
+        'Drag up/down or hold to roll climber cylinder',
+        'Hoch/Runter ziehen oder halten zum Drehen der Kletterer-Walze'
+      )}
+      className={`relative h-11 overflow-hidden rounded-xl border touch-none select-none cursor-ns-resize transition-colors ${
+        disabled ? 'opacity-50 pointer-events-none' : ''
+      } ${
+        darkOverlay
+          ? flash || isAutoRolling
+            ? 'bg-red-600/95 text-white border-red-400 shadow-lg backdrop-blur-sm'
+            : 'bg-slate-950/90 hover:bg-slate-900 text-white border-white/25 shadow-lg backdrop-blur-sm'
+          : flash || isAutoRolling
+          ? 'bg-red-600 text-white border-red-500 shadow-sm'
+          : 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100 border-slate-200/80 dark:border-slate-700/80 hover:bg-slate-200/80 dark:hover:bg-slate-700/80'
+      } ${className}`}
+    >
+      {/* Subtle 3D Cylinder Top/Bottom Shading */}
+      <div
+        className={`pointer-events-none absolute inset-x-0 top-0 h-2.5 z-10 bg-gradient-to-b ${
+          darkOverlay
+            ? 'from-black/45 to-transparent'
+            : flash || isAutoRolling
+            ? 'from-black/15 to-transparent'
+            : 'from-slate-200/75 dark:from-slate-950/60 to-transparent'
+        }`}
+      />
+      <div
+        className={`pointer-events-none absolute inset-x-0 bottom-0 h-2.5 z-10 bg-gradient-to-t ${
+          darkOverlay
+            ? 'from-black/45 to-transparent'
+            : flash || isAutoRolling
+            ? 'from-black/15 to-transparent'
+            : 'from-slate-200/75 dark:from-slate-950/60 to-transparent'
+        }`}
+      />
+
+      {/* Rotating Drum Items */}
+      <div className="relative w-full h-full flex items-center justify-center px-2.5 pr-6">
+        {/* Intrinsic width sizer so w-fit containers expand cleanly to full climber name */}
+        <div aria-hidden="true" className="invisible min-w-0 max-w-full flex items-center justify-center gap-1.5 text-center pointer-events-none">
+          <span className="shrink-0 text-sm leading-none">{activeProfile.flagEmoji || '🧗'}</span>
+          <span
+            className={`font-bold break-words whitespace-normal ${
+              activeProfile.name.length > 24
+                ? 'text-[10px] leading-[1.1]'
+                : activeProfile.name.length > 16
+                ? 'text-[11px] leading-[1.15]'
+                : 'text-xs leading-tight'
+            }`}
+          >
+            {activeProfile.name}
+          </span>
+        </div>
+        {cylinderRows.map(({ offset, item }) => {
+          if (!item) return null;
+          const yPx = offset * CYLINDER_PITCH + dragY;
+          const distNorm = Math.min(1.4, Math.abs(yPx) / CYLINDER_PITCH);
+          const scale = Math.max(0.8, 1 - distNorm * 0.16);
+          const idleOpacity = offset === 0 ? 1 : 0.18;
+          const rollingOpacity = Math.max(0.05, 1 - distNorm * 0.78);
+          const opacity = isRolling ? rollingOpacity : idleOpacity;
+          const nameLen = item.name.length;
+          const sizeClass =
+            nameLen > 24
+              ? 'text-[10px] leading-[1.1]'
+              : nameLen > 16
+              ? 'text-[11px] leading-[1.15]'
+              : 'text-xs leading-tight';
+
+          return (
+            <div
+              key={`${item.id}-${offset}`}
+              style={{
+                transform: `translateY(${yPx}px) scale(${scale})`,
+                opacity,
+              }}
+              className={`absolute inset-x-1.5 pr-4 flex items-center justify-center gap-1.5 text-center pointer-events-none ${
+                skipAnim ? 'transition-none' : 'transition-[transform,opacity] duration-200 ease-out'
+              }`}
+            >
+              <span className="shrink-0 text-sm leading-none">{item.flagEmoji || '🧗'}</span>
+              <span className={`font-bold break-words whitespace-normal ${sizeClass}`}>
+                {item.name}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Right Drum Indicator */}
+      <ChevronsUpDown
+        className={`pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 z-20 ${
+          flash || isAutoRolling ? 'text-white' : darkOverlay ? 'text-slate-300' : 'text-slate-400'
+        }`}
+      />
+    </div>
+  );
+};
+
 export const SmartTimer: React.FC<SmartTimerProps> = ({
   onRunFinished,
   onOpenAnalysis,
   currentCategory,
-  onSelectCategory,
   lang,
   userProfile,
   appSettings,
+  onUpdateAppSettings,
   soloConfig,
   onSoloConfigChange,
   soloLaunchNonce = 0,
@@ -257,6 +658,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   onWallSegmentChange,
   segmentLaunchNonce = 0,
   onProfileSwitched,
+  onOpenGhostTab,
   onDeleteRun,
 }) => {
   const profile = userProfile || getUserProfile();
@@ -282,17 +684,26 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   const maxCameraFov = effectiveSettings.maxCameraFov !== false;
   const cameraFit = maxCameraFov ? 'contain' : effectiveSettings.cameraFit;
   const showTimerHints = effectiveSettings.showTimerHints;
+  const showPoseTelemetry = Boolean(effectiveSettings.showPoseTelemetry);
+  const autoAdvanceClimber = Boolean(effectiveSettings.autoAdvanceClimber);
 
-  // Quick 1-Tap Climber Switcher
+  // Inline Rotating Cylinder Climber Switcher
   const [climberProfiles, setClimberProfiles] = useState<UserProfile[]>(getAllProfiles);
-  const [showClimberSwitcher, setShowClimberSwitcher] = useState<boolean>(false);
-  const [newClimberName, setNewClimberName] = useState<string>('');
+  const [climberSwitchFlash, setClimberSwitchFlash] = useState<boolean>(false);
+  const [dismissedHintsForSession, setDismissedHintsForSession] = useState<boolean>(false);
+  const [dismissedSegmentId, setDismissedSegmentId] = useState<string | null>(null);
 
   // Timer states
   const [isRunning, setIsRunning] = useState(false);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [countdownState, setCountdownState] = useState<CountdownState>('idle');
   const [startMode, setStartMode] = useState<StartMode>(() => effectiveSettings.defaultStartMode);
+  const [manualEntryTime, setManualEntryTime] = useState<string>('');
+  const [manualEntrySplit1, setManualEntrySplit1] = useState<string>('');
+  const [manualEntrySplit2, setManualEntrySplit2] = useState<string>('');
+  const [manualEntryShowSplits, setManualEntryShowSplits] = useState<boolean>(false);
+  const [manualEntryFalseStart, setManualEntryFalseStart] = useState<boolean>(false);
+  const [manualEntryNote, setManualEntryNote] = useState<string>('');
 
   // Splits & Reaction
   const [split1Time, setSplit1Time] = useState<number | null>(null);
@@ -316,10 +727,50 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
 
   // Viewfinder & Positioning Helpers (only active in AI Kamera mode)
   const [isCameraExpanded, setIsCameraExpanded] = useState<boolean>(false);
+  const [showModeMenu, setShowModeMenu] = useState<boolean>(false);
+  const [showCameraTools, setShowCameraTools] = useState<boolean>(false);
+  const [showSoundScanner, setShowSoundScanner] = useState<boolean>(false);
+  const [showRunVideo, setShowRunVideo] = useState<boolean>(false);
+  const [showCameraGuide, setShowCameraGuide] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(CAMERA_GUIDE_SEEN_KEY) !== 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [showWelcomeStrip, setShowWelcomeStrip] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(WELCOME_GUIDE_SEEN_KEY) !== 'true';
+    } catch {
+      return true;
+    }
+  });
   const [gestureToast, setGestureToast] = useState<string | null>(null);
   const [swipePreview, setSwipePreview] = useState<
     'save' | 'delete' | 'restart' | 'exit' | 'need_two_fingers' | null
   >(null);
+
+  useEffect(() => {
+    setShowRunVideo(false);
+  }, [finishedRun?.id]);
+
+  const dismissCameraGuide = () => {
+    setShowCameraGuide(false);
+    try {
+      localStorage.setItem(CAMERA_GUIDE_SEEN_KEY, 'true');
+    } catch {
+      // ignore
+    }
+  };
+
+  const dismissWelcomeStrip = () => {
+    setShowWelcomeStrip(false);
+    try {
+      localStorage.setItem(WELCOME_GUIDE_SEEN_KEY, 'true');
+    } catch {
+      // ignore
+    }
+  };
 
   // Per-category Horizontal Trigger Lines: ONLY Bottom (Start) and Top (Finish) are calibrated; splits are auto-computed!
   const [calibrations, setCalibrations] = useState<Record<RouteCategory, CategoryCalibration>>(getStoredCalibrations);
@@ -426,32 +877,58 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     (targetId: string) => {
       const switched = setActiveProfileId(targetId);
       setClimberProfiles(getAllProfiles());
-      setShowClimberSwitcher(false);
       onProfileSwitched?.(switched);
-      setCalibrationSavedToast(`🧗 ${pickLang(lang, 'Lezec', 'Climber', 'Kletterer')}: ${switched.flagEmoji || ''} ${switched.name}`);
-      setTimeout(() => setCalibrationSavedToast(null), 2000);
+      const cat: RouteCategory = switched.defaultCategory || 'adults_15m';
+      const wallBadge = cat === 'youth_u15' ? '10m U15' : cat === 'youth_u13' ? '10m U13' : '15m';
+      setClimberSwitchFlash(true);
+      setTimeout(() => setClimberSwitchFlash(false), 260);
+      setCalibrationSavedToast(
+        `🧗 ${switched.flagEmoji || ''} ${switched.name} · ${wallBadge}`
+      );
+      setTimeout(() => setCalibrationSavedToast(null), 1800);
     },
-    [onProfileSwitched, lang]
+    [onProfileSwitched]
   );
 
-  const handleQuickCreateClimber = useCallback(
-    (e: React.FormEvent) => {
-      e.preventDefault();
-      const trimmed = newClimberName.trim();
-      if (!trimmed) return;
-      const created = createProfile({
-        name: trimmed,
-        defaultCategory: currentCategory,
-      });
-      setNewClimberName('');
-      setClimberProfiles(getAllProfiles());
-      setShowClimberSwitcher(false);
-      onProfileSwitched?.(created);
-      setCalibrationSavedToast(`✓ ${pickLang(lang, 'Přidán a přepnut', 'Added & switched', 'Hinzugefügt & gewechselt')}: ${created.name}`);
-      setTimeout(() => setCalibrationSavedToast(null), 2200);
+  const stepClimber = useCallback(
+    (delta: 1 | -1) => {
+      if (isRunning) return;
+      const list = getAllProfiles();
+      setClimberProfiles(list);
+      if (list.length <= 1) {
+        setShowModeMenu(false);
+        setShowCameraTools(false);
+        setCalibrationSavedToast(
+          pickLang(
+            lang,
+            'Přidejte dalšího lezce přes ikonu profilu nahoře ↗',
+            'Add another climber via the top profile icon ↗',
+            'Weiteren Kletterer über das Profil-Symbol oben hinzufügen ↗'
+          )
+        );
+        setTimeout(() => setCalibrationSavedToast(null), 2200);
+        return;
+      }
+      const curIdx = Math.max(
+        0,
+        list.findIndex((p) => p.id === profile.id)
+      );
+      const nextIdx = (curIdx + delta + list.length) % list.length;
+      handleSwitchClimber(list[nextIdx].id);
     },
-    [newClimberName, currentCategory, onProfileSwitched, lang]
+    [isRunning, profile.id, handleSwitchClimber, lang]
   );
+
+  useEffect(() => {
+    setDismissedSegmentId(null);
+  }, [segmentLaunchNonce, activeSegment.segmentId]);
+
+  const dismissTimerHintsBanner = useCallback(() => {
+    setDismissedHintsForSession(true);
+    if (onUpdateAppSettings && effectiveSettings.showTimerHints) {
+      onUpdateAppSettings({ ...effectiveSettings, showTimerHints: false });
+    }
+  }, [onUpdateAppSettings, effectiveSettings]);
 
   // Calibration updater methods
   const updateCalibrationField = <K extends keyof CategoryCalibration>(field: K, val: CategoryCalibration[K]) => {
@@ -1717,8 +2194,29 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       setLastLineTrigger(null);
       setVideoShareFeedback(null);
 
+      // Coach multi-climber auto-advance queue
+      let advancedToName: string | null = null;
+      if (sensorStateRef.current.autoAdvanceClimber) {
+        const allList = getAllProfiles();
+        if (allList.length > 1) {
+          const curIdx = allList.findIndex((p) => p.id === sensorStateRef.current.profileId);
+          const nextProf = allList[(curIdx >= 0 ? curIdx + 1 : 0) % allList.length];
+          if (nextProf && nextProf.id !== sensorStateRef.current.profileId) {
+            setActiveProfileId(nextProf.id);
+            setClimberProfiles(allList);
+            onProfileSwitched?.(nextProf);
+            const nextCat: RouteCategory = nextProf.defaultCategory || 'adults_15m';
+            const nextWallBadge = nextCat === 'youth_u15' ? '10m U15' : nextCat === 'youth_u13' ? '10m U13' : '15m';
+            advancedToName = `${nextProf.flagEmoji || '🧗'} ${nextProf.name} (${nextWallBadge})`;
+          }
+        }
+      }
+      const nextSuffix = advancedToName
+        ? ` · ${pickLang(lang, 'Další', 'Next', 'Nächster')}: ${advancedToName}`
+        : '';
+
       showGestureFeedback(
-        triggeredSyncDownload
+        (triggeredSyncDownload
           ? pickLang(
               lang,
               '📥 Stahování do telefonu spuštěno — další lezec může startovat!',
@@ -1744,10 +2242,10 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               `✓ Pokus (${snapshotRun.totalTime.toFixed(3)}s) uložen — připraveno pro dalšího lezce`,
               `✓ Run (${snapshotRun.totalTime.toFixed(3)}s) saved — ready for next climber`,
               `✓ Lauf (${snapshotRun.totalTime.toFixed(3)}s) gespeichert — bereit für nächsten Kletterer`
-            )
+            )) + nextSuffix
       );
     },
-    [enqueueVideoExport, lang]
+    [enqueueVideoExport, lang, onProfileSwitched]
   );
 
   const handleSaveAllReadyDownloads = () => {
@@ -3743,6 +4241,15 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
       }
       resetTrackingBuffers();
       setIsCameraExpanded(false);
+      setShowCameraTools(false);
+      setIsCalibrating(false);
+      setEditingLine(null);
+      if (countdownState === 'armed') {
+        setCountdownState('idle');
+      }
+      if (startMode === 'camera_motion') {
+        setStartMode('manual');
+      }
       setCameraActive(false);
       return;
     }
@@ -4084,6 +4591,8 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     soloPrepActive: soloPrepRemainingSec > 0,
     soloRestActive: soloRestRemainingSec > 0,
     hasFinishedRun: Boolean(finishedRun),
+    autoAdvanceClimber,
+    profileId: profile.id,
     enqueueVideoExport,
     startTimerNow,
     stopTimer,
@@ -4120,6 +4629,8 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     soloPrepActive: soloPrepRemainingSec > 0,
     soloRestActive: soloRestRemainingSec > 0,
     hasFinishedRun: Boolean(finishedRun),
+    autoAdvanceClimber,
+    profileId: profile.id,
     enqueueVideoExport,
     startTimerNow,
     stopTimer,
@@ -5100,6 +5611,53 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     }
   };
 
+  const handleStepVideoFrame = (direction: -1 | 1) => {
+    const vid = playbackVideoRef.current;
+    if (!vid) return;
+    vid.pause();
+    const fps = videoTargetFps === 60 ? 60 : 30;
+    const step = 1 / fps;
+    const duration = Number.isFinite(vid.duration) ? vid.duration : 9999;
+    const nextSec = Math.max(0, Math.min(duration, vid.currentTime + direction * step));
+    vid.currentTime = nextSec;
+    setPlaybackVideoSec(nextSec);
+    setIsPlaybackPlaying(false);
+  };
+
+  const handleReadyNextAttempt = () => {
+    resetTimer();
+    setFinishedRun(null);
+    setElapsedMs(0);
+    setSplit1Time(null);
+    setSplit2Time(null);
+    split1TimeRef.current = null;
+    split2TimeRef.current = null;
+    setRecordedVideoUrl(null);
+    setShowDeleteVideoConfirm(false);
+    setShowDeleteRunConfirm(false);
+    setShowCloudPicker(false);
+    setLastLineTrigger(null);
+    setVideoShareFeedback(null);
+
+    if (autoAdvanceClimber && climberProfiles.length > 1) {
+      const allList = getAllProfiles();
+      const curIdx = allList.findIndex((p) => p.id === profile.id);
+      const nextProf = allList[(curIdx >= 0 ? curIdx + 1 : 0) % allList.length];
+      if (nextProf && nextProf.id !== profile.id) {
+        setActiveProfileId(nextProf.id);
+        setClimberProfiles(allList);
+        onProfileSwitched?.(nextProf);
+        const nextCat: RouteCategory = nextProf.defaultCategory || 'adults_15m';
+        const nextWallBadge = nextCat === 'youth_u15' ? '10m U15' : nextCat === 'youth_u13' ? '10m U13' : '15m';
+        showGestureFeedback(
+          `🧗 ${pickLang(lang, 'Další lezec ve frontě', 'Next climber queued', 'Nächster Kletterer')}: ${nextProf.flagEmoji || ''} ${nextProf.name} · ${nextWallBadge}`
+        );
+        return;
+      }
+    }
+    showGestureFeedback(pickLang(lang, 'Připraveno pro další pokus', 'Ready for next attempt', 'Bereit für nächsten Versuch'));
+  };
+
   const showGestureFeedback = (msg: string) => {
     setGestureToast(msg);
     if (gestureToastTimerRef.current) {
@@ -5108,6 +5666,107 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
     gestureToastTimerRef.current = setTimeout(() => {
       setGestureToast(null);
     }, 2600);
+  };
+
+  const handleSaveManualEntry = (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const parsedTime = parseFloat(manualEntryTime.replace(',', '.'));
+    if (isNaN(parsedTime) || parsedTime <= 0 || parsedTime > 120) {
+      setCalibrationSavedToast(
+        pickLang(lang, 'Zadejte platný čas (např. 6.420)', 'Enter a valid time (e.g. 6.420)', 'Gültige Zeit eingeben (z. B. 6.420)')
+      );
+      setTimeout(() => setCalibrationSavedToast(null), 2000);
+      return;
+    }
+
+    const totalSeconds = parseFloat(parsedTime.toFixed(3));
+    const segId = isSegmentTraining ? activeSegment.segmentId : 'full';
+    const defaultSplits = computeSplitsForTime(totalSeconds, currentCategory, segId);
+
+    const customS1 = parseFloat(manualEntrySplit1.replace(',', '.'));
+    const customS2 = parseFloat(manualEntrySplit2.replace(',', '.'));
+
+    let finalSplits = defaultSplits;
+    if (hasSplit2Gate) {
+      const s1 = !isNaN(customS1) && customS1 > 0 && customS1 < totalSeconds ? parseFloat(customS1.toFixed(2)) : defaultSplits.split1;
+      const s2 =
+        !isNaN(customS2) && customS2 > 0 && s1 + customS2 < totalSeconds
+          ? parseFloat(customS2.toFixed(2))
+          : parseFloat(Math.max(0.01, (totalSeconds - s1) * 0.5).toFixed(2));
+      const s3 = parseFloat(Math.max(0.01, totalSeconds - s1 - s2).toFixed(2));
+      finalSplits = { split1: s1, split2: s2, split3: s3 };
+    } else if (hasSplit1Gate && !isNaN(customS1) && customS1 > 0 && customS1 < totalSeconds) {
+      const s1 = parseFloat(customS1.toFixed(2));
+      finalSplits = { split1: s1, split2: 0, split3: parseFloat(Math.max(0.01, totalSeconds - s1).toFixed(2)) };
+    }
+
+    const manualRun: SpeedRun = {
+      id: 'manual-' + Date.now(),
+      date: new Date().toISOString(),
+      totalTime: totalSeconds,
+      splits: finalSplits,
+      reactionTime: manualEntryFalseStart ? 0.08 : 0.14,
+      isFalseStart: manualEntryFalseStart,
+      betaUsed: selectedBeta,
+      routeCategory: currentCategory,
+      segmentId: segId,
+      segmentLabel: isSegmentTraining ? activeSegment.label : undefined,
+      gym: profile.homeGym || pickLang(lang, 'Trénink', 'Training', 'Training'),
+      climberId: profile.id,
+      climberName: profile.name || pickLang(lang, 'Lezec', 'Climber', 'Kletterer'),
+      nationalityCode: profile.nationalityCode,
+      flagEmoji: profile.flagEmoji,
+      gender: profile.gender,
+      notes: manualEntryNote.trim() || undefined,
+      cloudSyncStatus: 'local',
+      isPersonalBest: false,
+    };
+
+    const savedList = saveRun(manualRun);
+    const persisted = savedList[0] || manualRun;
+    setFinishedRun(persisted);
+    onRunFinished(persisted);
+    setManualEntryTime('');
+    setManualEntrySplit1('');
+    setManualEntrySplit2('');
+    setManualEntryFalseStart(false);
+
+    if (persisted.isPersonalBest && !persisted.isFalseStart && !isSegmentTraining) {
+      playFinishFanfare();
+      try {
+        confetti({
+          particleCount: 70,
+          spread: 65,
+          origin: { y: 0.6 },
+          colors: ['#ef4444', '#f59e0b', '#3b82f6', '#10b981'],
+        });
+      } catch {
+        // ignore
+      }
+    } else {
+      playSplitChime();
+    }
+
+    const wallBadge =
+      currentCategory === 'youth_u15' ? '10m U15' : currentCategory === 'youth_u13' ? '10m U13' : '15m';
+    let toastMsg = `✓ ${persisted.totalTime.toFixed(3)}s · ${wallBadge} · ${profile.name}`;
+
+    if (autoAdvanceClimber && climberProfiles.length > 1) {
+      const allList = getAllProfiles();
+      const curIdx = allList.findIndex((p) => p.id === profile.id);
+      const nextProf = allList[(curIdx >= 0 ? curIdx + 1 : 0) % allList.length];
+      if (nextProf && nextProf.id !== profile.id) {
+        setActiveProfileId(nextProf.id);
+        setClimberProfiles(allList);
+        onProfileSwitched?.(nextProf);
+        const nextCat: RouteCategory = nextProf.defaultCategory || 'adults_15m';
+        const nextWall = nextCat === 'youth_u15' ? '10m U15' : nextCat === 'youth_u13' ? '10m U13' : '15m';
+        toastMsg += ` → ${nextProf.name} (${nextWall})`;
+      }
+    }
+
+    setCalibrationSavedToast(toastMsg);
+    setTimeout(() => setCalibrationSavedToast(null), 2400);
   };
 
   // Gesture 1: Swipe Left (1 finger) -> Save Run / Video in Background (or Calibration)
@@ -5350,297 +6009,408 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
   };
 
   return (
-    <div className="max-w-3xl mx-auto px-3 sm:px-6 py-3 sm:py-5 space-y-3 sm:space-y-4 w-full max-w-full overflow-x-hidden">
-      {/* Category Picker and Mode Selector */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
-        <div className="grid grid-cols-3 gap-1 p-1 bg-slate-200/80 dark:bg-slate-900 rounded-2xl text-xs font-bold">
-          <button
-            onClick={() => onSelectCategory('adults_15m')}
-            className={`min-h-[42px] px-3 py-1.5 rounded-xl transition-all ${
-              currentCategory === 'adults_15m'
-                ? 'bg-red-600 text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-            }`}
-          >
-            {pickLang(lang, '15m Dospělí', '15m Adults', '15m Erwachsene')}
-          </button>
-          <button
-            onClick={() => onSelectCategory('youth_u15')}
-            className={`min-h-[42px] px-3 py-1.5 rounded-xl transition-all ${
-              currentCategory === 'youth_u15'
-                ? 'bg-red-600 text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-            }`}
-          >
-            10m U15
-          </button>
-          <button
-            onClick={() => onSelectCategory('youth_u13')}
-            className={`min-h-[42px] px-3 py-1.5 rounded-xl transition-all ${
-              currentCategory === 'youth_u13'
-                ? 'bg-red-600 text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-            }`}
-          >
-            10m U13
-          </button>
-        </div>
-
-        {/* Start Mode Icons Grid: Manual -> Beeps -> AI Camera -> AI Sound */}
-        <div className="grid grid-cols-4 gap-1 p-1 bg-slate-200/80 dark:bg-slate-900 rounded-2xl text-xs font-bold">
-          {[
-            {
-              id: 'manual' as StartMode,
-              label: lang === 'cs' ? 'Ruční' : lang === 'de' ? 'Manuell' : 'Manual',
-            },
-            {
-              id: 'ifsc_countdown' as StartMode,
-              label: lang === 'cs' ? 'Pípnutí' : lang === 'de' ? 'Piepton' : 'Beeps',
-            },
-            { id: 'camera_motion' as StartMode, label: t.startCamera },
-            { id: 'sound_trigger' as StartMode, label: t.startSound },
-          ].map((m) => (
+    <div className="max-w-3xl mx-auto px-3 sm:px-6 py-2.5 sm:py-4 space-y-2.5 sm:space-y-3.5 w-full max-w-full overflow-x-hidden">
+      {/* First-Launch 1-Time Quick Orientation Strip */}
+      {showWelcomeStrip && !isCameraExpanded && !isRunning && !finishedRun && (
+        <div className="p-2.5 rounded-2xl bg-slate-900 text-white border border-slate-800 space-y-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold text-slate-100">
+              {pickLang(lang, 'Jak chceš dnes měřit?', 'How do you want to train today?', 'Wie möchtest du heute messen?')}
+            </span>
             <button
-              key={m.id}
-              onClick={() => {
-                setStartMode(m.id);
-                setCountdownState('idle');
-                if (m.id !== 'camera_motion') {
-                  setIsCalibrating(false);
-                }
-                if (m.id === 'camera_motion' && !cameraActive) startCameraStream(facingMode);
-                if (m.id === 'sound_trigger' && !micActive) ensureMicReady();
-              }}
-              className={`min-h-[42px] px-2 py-1.5 rounded-xl transition-all ${
-                startMode === m.id
-                  ? 'bg-white dark:bg-slate-800 text-slate-950 dark:text-white shadow-sm'
-                  : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
-              }`}
+              type="button"
+              onClick={dismissWelcomeStrip}
+              aria-label={pickLang(lang, 'Skrýt', 'Hide', 'Ausblenden')}
+              className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800"
             >
-              {m.label}
+              <X className="w-4 h-4" />
             </button>
-          ))}
+          </div>
+          <div className="grid grid-cols-3 gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                setStartMode('ifsc_countdown');
+                dismissWelcomeStrip();
+              }}
+              className="min-h-[42px] px-2 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-center font-bold flex flex-col items-center justify-center gap-0.5"
+            >
+              <span className="text-sm">⏱️</span>
+              <span className="text-[11px]">{pickLang(lang, 'Stopky', 'Stopwatch', 'Stoppuhr')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setStartMode('camera_motion');
+                if (!cameraActive) startCameraStream(facingMode);
+                dismissWelcomeStrip();
+              }}
+              className="min-h-[42px] px-2 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-center font-bold flex flex-col items-center justify-center gap-0.5"
+            >
+              <span className="text-sm">📷</span>
+              <span className="text-[11px]">{pickLang(lang, 'AI Kamera', 'AI Camera', 'KI-Kamera')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                dismissWelcomeStrip();
+                onOpenGhostTab?.();
+              }}
+              className="min-h-[42px] px-2 py-1.5 rounded-xl bg-slate-950 hover:bg-slate-800 border border-slate-800 text-center font-bold flex flex-col items-center justify-center gap-0.5"
+            >
+              <span className="text-sm">🎧</span>
+              <span className="text-[11px]">{pickLang(lang, 'Sám (Ghost)', 'Solo Coach', 'Solo-Coach')}</span>
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Quick 1-Tap Climber Switcher Bar (fast changeover while video exports in background) */}
-      <div className="relative flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs">
-        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-          <Users className="w-3.5 h-3.5 text-red-500 shrink-0" />
-          <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 shrink-0">
-            {pickLang(lang, 'Lezec:', 'Climber:', 'Kletterer:')}
-          </span>
-          {climberProfiles.slice(0, 4).map((p) => {
-            const isActive = p.id === profile.id;
-            return (
-              <button
-                key={p.id}
-                type="button"
-                disabled={isRunning}
-                onClick={() => handleSwitchClimber(p.id)}
-                className={`min-h-[32px] px-2.5 py-1 rounded-xl font-bold transition-all flex items-center gap-1 border disabled:opacity-50 ${
-                  isActive
-                    ? 'bg-red-600 text-white border-red-500 shadow-sm'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-transparent hover:bg-slate-200 dark:hover:bg-slate-700'
-                }`}
-              >
-                <span>{p.flagEmoji || '🧗'}</span>
-                <span className="truncate max-w-[96px]">{p.name}</span>
-              </button>
-            );
-          })}
+      {/* VARIANT A: Single Unified Top Control Row (Mode Dropdown + Inline Rotating Climber Cylinder + Compact Icons) */}
+      <div className="relative z-20">
+        <div className="flex items-center justify-between gap-1.5 px-1.5 sm:px-2 py-1 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs shadow-sm">
+          {/* Left: Start Mode Dropdown Trigger (compact on narrow mobile so climber name stays full) */}
           <button
             type="button"
             disabled={isRunning}
             onClick={() => {
-              setClimberProfiles(getAllProfiles());
-              setShowClimberSwitcher((prev) => !prev);
+              setShowModeMenu((prev) => !prev);
+              setShowCameraTools(false);
             }}
-            className="min-h-[32px] px-2.5 py-1 rounded-xl font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors flex items-center gap-1 disabled:opacity-50"
-            title={pickLang(lang, 'Další lezci nebo rychlé přidání lezce', 'More climbers or quick add', 'Weitere Kletterer oder schnell hinzufügen')}
+            className="h-11 px-2 sm:px-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-white font-bold flex items-center gap-1 sm:gap-1.5 shrink-0 transition-colors disabled:opacity-50"
+            title={pickLang(lang, 'Vybrat způsob měření', 'Select timing mode', 'Messmodus wählen')}
           >
-            {climberProfiles.length > 4 ? (
-              <>
-                <span>+{climberProfiles.length - 4}</span>
-                <ChevronDown className="w-3.5 h-3.5" />
-              </>
+            {startMode === 'camera_motion' ? (
+              <Camera className="w-3.5 h-3.5 text-red-500 shrink-0" />
+            ) : startMode === 'sound_trigger' ? (
+              <Mic className="w-3.5 h-3.5 text-red-500 shrink-0" />
+            ) : startMode === 'ifsc_countdown' ? (
+              <Volume2 className="w-3.5 h-3.5 text-red-500 shrink-0" />
+            ) : startMode === 'manual_entry' ? (
+              <Edit3 className="w-3.5 h-3.5 text-red-500 shrink-0" />
             ) : (
-              <>
-                <UserPlus className="w-3.5 h-3.5" />
-                <span className="hidden xs:inline">{pickLang(lang, 'Další', 'More', 'Mehr')}</span>
-              </>
+              <Play className="w-3.5 h-3.5 text-red-500 shrink-0" />
             )}
-          </button>
-        </div>
-
-        {/* Camera Live Toggle & Live Scene Actions (other camera/video preferences live in Settings) */}
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            onClick={toggleCamera}
-            className={`min-h-[36px] px-3 py-1 rounded-xl font-bold transition-all flex items-center gap-1.5 ${
-              cameraActive
-                ? 'bg-red-600 text-white shadow-sm'
-                : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200'
-            }`}
-          >
-            <Camera className="w-4 h-4" />
-            <span>
-              {cameraActive
-                ? pickLang(lang, 'Kamera aktivní', 'Camera Active', 'Kamera aktiv')
-                : pickLang(lang, 'Aktivovat kameru', 'Enable Camera', 'Kamera aktivieren')}
+            <span className="sm:hidden whitespace-nowrap text-[11px]">
+              {startMode === 'manual'
+                ? pickLang(lang, 'Ruč', 'Man', 'Man')
+                : startMode === 'ifsc_countdown'
+                ? pickLang(lang, 'Píp', 'Beep', 'Ton')
+                : startMode === 'camera_motion'
+                ? pickLang(lang, 'AI', 'AI', 'KI')
+                : startMode === 'manual_entry'
+                ? pickLang(lang, 'Zápis', 'Log', 'Eintrag')
+                : pickLang(lang, 'Zvuk', 'Mic', 'Ton')}
             </span>
+            <span className="hidden sm:inline whitespace-nowrap">
+              {startMode === 'manual'
+                ? lang === 'cs'
+                  ? 'Ruční'
+                  : lang === 'de'
+                  ? 'Manuell'
+                  : 'Manual'
+                : startMode === 'ifsc_countdown'
+                ? lang === 'cs'
+                  ? 'Pípnutí'
+                  : lang === 'de'
+                  ? 'Piepton'
+                  : 'Beeps'
+                : startMode === 'camera_motion'
+                ? t.startCamera
+                : startMode === 'manual_entry'
+                ? pickLang(lang, 'Zapsat čas', 'Log time', 'Zeit eintragen')
+                : t.startSound}
+            </span>
+            <ChevronDown className={`w-3.5 h-3.5 text-slate-400 transition-transform ${showModeMenu ? 'rotate-180' : ''}`} />
           </button>
 
-          {cameraActive && (
-            <>
-              {isAiCameraMode && (
-                <>
-                  <button
-                    onClick={() => {
-                      const next = !isCalibrating;
-                      setIsCalibrating(next);
-                      if (!next) {
-                        setEditingLine(null);
-                      }
-                    }}
-                    className={`min-h-[36px] px-2.5 py-1 rounded-xl font-bold transition-all flex items-center gap-1 border ${
-                      isCalibrating
-                        ? 'bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 border-red-300 dark:border-red-900'
-                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-transparent hover:bg-slate-200'
-                    }`}
-                    title={pickLang(
-                      lang,
-                      'Kalibrace spodní a horní linie (mezičasy se dopočítají automaticky)',
-                      'Calibrate bottom and top lines (splits auto-calculated)',
-                      'Untere und obere Linie kalibrieren (Zwischenzeiten automatisch)'
-                    )}
-                  >
-                    <Sliders className="w-3.5 h-3.5" />
-                    <span>{pickLang(lang, 'Kalibrace', 'Calibrate', 'Kalibrieren')}</span>
-                  </button>
+          {/* Center: Inline Rotating Climber Cylinder (Full Name Visible, Drag/Hold Rotates in Place) */}
+          <ClimberCylinderRoller
+            profiles={climberProfiles}
+            activeProfile={profile}
+            disabled={isRunning}
+            flash={climberSwitchFlash}
+            lang={lang}
+            className="flex-1 min-w-0"
+            onStep={stepClimber}
+          />
 
-                  <button
-                    type="button"
-                    onClick={captureWallBackground}
-                    className={`min-h-[36px] px-2.5 py-1 rounded-xl font-bold transition-all flex items-center gap-1 border ${
-                      wallBgReady
-                        ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 border-blue-300 dark:border-blue-800'
-                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-transparent hover:bg-slate-200'
-                    }`}
-                    title={pickLang(
-                      lang,
-                      'Naskenovat prázdnou stěnu pro přesnější AI sledování',
-                      'Scan empty wall for sharper AI tracking',
-                      'Leere Wand für präziseres KI-Tracking scannen'
-                    )}
-                  >
-                    <Crosshair className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">{pickLang(lang, 'Naskenovat stěnu', 'Scan wall', 'Wand scannen')}</span>
-                  </button>
+          {/* Right: Compact Icon Controls (Direct Camera ON/OFF toggle + Camera Tools when active) */}
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setShowModeMenu(false);
+                void toggleCamera();
+              }}
+              className={`h-11 w-10 rounded-xl font-bold transition-all flex items-center justify-center border ${
+                cameraActive
+                  ? 'bg-red-600 hover:bg-red-700 text-white border-red-500 shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-transparent hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+              title={
+                cameraActive
+                  ? pickLang(lang, 'Vypnout kameru', 'Turn off camera', 'Kamera ausschalten')
+                  : pickLang(lang, 'Zapnout kameru (video)', 'Turn on camera (video)', 'Kamera einschalten (Video)')
+              }
+              aria-label={
+                cameraActive
+                  ? pickLang(lang, 'Vypnout kameru', 'Turn off camera', 'Kamera ausschalten')
+                  : pickLang(lang, 'Zapnout kameru', 'Turn on camera', 'Kamera einschalten')
+              }
+            >
+              <Camera className="w-4 h-4" />
+            </button>
 
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (lockedClimber) {
-                        unlockClimber();
-                      } else {
-                        setIsPickingClimber((prev) => !prev);
-                      }
-                    }}
-                    className={`min-h-[36px] px-2.5 py-1 rounded-xl font-bold transition-all flex items-center gap-1 border ${
-                      lockedClimber
-                        ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-400 dark:border-emerald-700'
-                        : isPickingClimber
-                        ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-400 animate-pulse'
-                        : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-transparent hover:bg-slate-200'
-                    }`}
-                    title={pickLang(
-                      lang,
-                      'Kliknutím na osobu v obraze ji zafixujete, aby kolemjdoucí nenarušili sledování',
-                      'Tap a person in frame to lock tracking and ignore passersby',
-                      'Person im Bild antippen zum Fixieren (Passanten ignorieren)'
-                    )}
-                  >
-                    {lockedClimber ? <Lock className="w-3.5 h-3.5 text-emerald-500" /> : <Unlock className="w-3.5 h-3.5" />}
-                    <span>
-                      {lockedClimber
-                        ? pickLang(lang, 'Zafixováno', 'Locked', 'Fixiert')
-                        : isPickingClimber
-                        ? pickLang(lang, 'Klepni na lezce', 'Tap climber', 'Kletterer antippen')
-                        : pickLang(lang, 'Zafixovat osobu', 'Lock person', 'Person fixieren')}
-                    </span>
-                  </button>
-                </>
-              )}
-
+            {cameraActive && (
               <button
                 type="button"
-                onClick={() => setIsCameraExpanded((prev) => !prev)}
-                className={`min-h-[36px] px-2.5 py-1 rounded-xl font-bold transition-all flex items-center gap-1 border ${
-                  isCameraExpanded
-                    ? 'bg-emerald-600 text-white border-emerald-500 shadow-sm'
-                    : 'bg-slate-900 dark:bg-slate-800 text-white border-slate-700 hover:bg-slate-800'
+                onClick={() => {
+                  setShowCameraTools((prev) => !prev);
+                  setShowModeMenu(false);
+                }}
+                className={`h-11 w-9 rounded-xl font-bold transition-all flex items-center justify-center border relative ${
+                  showCameraTools || isCalibrating
+                    ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-950 border-slate-700 dark:border-white'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-transparent hover:bg-slate-200 dark:hover:bg-slate-700'
                 }`}
-                title={pickLang(lang, 'Roztáhnout kameru přes celý displej', 'Expand camera fullscreen', 'Kamera im Vollbild')}
+                title={pickLang(lang, 'Nástroje a kalibrace kamery', 'Camera tools & calibration', 'Kamera-Werkzeuge & Kalibrierung')}
+                aria-label={pickLang(lang, 'Nástroje kamery', 'Camera tools', 'Kamera-Werkzeuge')}
               >
-                {isCameraExpanded ? <Minimize2 className="w-3.5 h-3.5" /> : <Expand className="w-3.5 h-3.5" />}
-                <span>
-                  {isCameraExpanded
-                    ? pickLang(lang, 'Zmenšit', 'Exit Full', 'Verkleinern')
-                    : pickLang(lang, 'Celý displej', 'Fullscreen', 'Vollbild')}
-                </span>
+                <Wrench className="w-4 h-4" />
+                {(isCalibrating || lockedClimber || wallBgReady) && (
+                  <span className="absolute top-2 right-1.5 w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                )}
               </button>
-
-              <button
-                onClick={switchCameraFacing}
-                title={pickLang(lang, 'Otočit kameru (Přední / Zadní)', 'Flip camera (Front / Back)', 'Kamera wechseln (Vorne / Hinten)')}
-                className="w-9 h-9 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center hover:bg-slate-200 transition-colors"
-              >
-                <RefreshCw className="w-4 h-4" />
-              </button>
-            </>
-          )}
+            )}
+          </div>
         </div>
 
-        {/* Climber Picker + Quick Add Dropdown */}
-        {showClimberSwitcher && !isCameraExpanded && (
-          <div className="w-full pt-2 mt-1 border-t border-slate-200 dark:border-slate-800 space-y-2 animate-in fade-in">
-            <div className="flex flex-wrap gap-1.5">
-              {climberProfiles.map((p) => (
+        {/* Mode Selection Dropdown Popover */}
+        {showModeMenu && !isCameraExpanded && (
+          <div className="mt-1.5 p-2 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl space-y-1 animate-in fade-in text-xs">
+            {[
+              {
+                id: 'manual' as StartMode,
+                title: lang === 'cs' ? 'Ruční stopky' : lang === 'de' ? 'Manuelle Stoppuhr' : 'Manual stopwatch',
+                desc: pickLang(lang, 'Start a dohmat klepnutím', 'Tap to start and stop', 'Tippen zum Starten & Stoppen'),
+                icon: Play,
+              },
+              {
+                id: 'ifsc_countdown' as StartMode,
+                title: lang === 'cs' ? 'Pípnutí (IFSC start)' : lang === 'de' ? 'Piepton (IFSC Start)' : 'IFSC Beeps',
+                desc: pickLang(lang, 'Oficiální příkazy + 3 pípnutí', 'Official marks/ready + 3 beeps', 'Offizielle Kommandos + 3 Pieptöne'),
+                icon: Volume2,
+              },
+              {
+                id: 'camera_motion' as StartMode,
+                title: t.startCamera,
+                desc: pickLang(lang, 'Automatický start, mezičasy i dohmat', 'Auto start, splits & finish via AI', 'Auto-Start, Zwischenzeiten & Ziel'),
+                icon: Camera,
+              },
+              {
+                id: 'sound_trigger' as StartMode,
+                title: t.startSound,
+                desc: pickLang(lang, 'Odstartuje na zvuk pípáku stěny', 'Triggers on wall beeper sound', 'Startet beim Wand-Startton'),
+                icon: Mic,
+              },
+              {
+                id: 'manual_entry' as StartMode,
+                title: pickLang(lang, 'Zapsat čas ručně', 'Enter time manually', 'Zeit manuell eintragen'),
+                desc: pickLang(lang, 'Zadat naměřený čas na zvolené délce stěny', 'Log measured time for selected wall length', 'Gemessene Zeit für aktuelle Wandlänge speichern'),
+                icon: Edit3,
+              },
+            ].map((item) => {
+              const Icon = item.icon;
+              const active = startMode === item.id;
+              return (
                 <button
-                  key={p.id}
+                  key={item.id}
                   type="button"
-                  onClick={() => handleSwitchClimber(p.id)}
-                  className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border flex items-center gap-1.5 transition-all ${
-                    p.id === profile.id
-                      ? 'bg-red-600 text-white border-red-500'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-transparent hover:border-slate-300 dark:hover:border-slate-700'
+                  onClick={() => {
+                    setStartMode(item.id);
+                    setCountdownState('idle');
+                    setShowModeMenu(false);
+                    if (item.id !== 'camera_motion') {
+                      setIsCalibrating(false);
+                      setShowCameraTools(false);
+                    }
+                    if (item.id === 'manual_entry' && cameraActive) {
+                      void toggleCamera();
+                    }
+                    if (item.id === 'camera_motion' && !cameraActive) void startCameraStream(facingMode);
+                    if (item.id === 'sound_trigger' && !micActive) void ensureMicReady();
+                  }}
+                  className={`w-full px-3 py-2 rounded-xl flex items-center justify-between gap-2 text-left transition-colors ${
+                    active
+                      ? 'bg-red-600 text-white'
+                      : 'hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100'
                   }`}
                 >
-                  <span>{p.flagEmoji || '🧗'}</span>
-                  <span>{p.name}</span>
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Icon className={`w-4 h-4 shrink-0 ${active ? 'text-white' : 'text-red-500'}`} />
+                    <div className="min-w-0">
+                      <div className="font-bold leading-tight">{item.title}</div>
+                      <div className={`text-[11px] truncate ${active ? 'text-red-100' : 'text-slate-500 dark:text-slate-400'}`}>
+                        {item.desc}
+                      </div>
+                    </div>
+                  </div>
+                  {active && <Check className="w-4 h-4 shrink-0" />}
                 </button>
-              ))}
-            </div>
-            <form onSubmit={handleQuickCreateClimber} className="flex items-center gap-1.5">
-              <input
-                type="text"
-                value={newClimberName}
-                onChange={(e) => setNewClimberName(e.target.value)}
-                placeholder={pickLang(lang, 'Nový lezec (např. Jana Nová)...', 'New climber name...', 'Neuer Kletterer...')}
-                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-900 dark:text-white outline-none focus:border-red-500"
-              />
+              );
+            })}
+          </div>
+        )}
+
+        {/* Camera Tools & Calibration Popover */}
+        {cameraActive && showCameraTools && !isCameraExpanded && (
+          <div className="mt-1.5 p-2 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl flex flex-wrap items-center gap-1.5 animate-in fade-in text-xs">
+            {isAiCameraMode && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !isCalibrating;
+                    setIsCalibrating(next);
+                    if (!next) setEditingLine(null);
+                    setShowCameraTools(false);
+                  }}
+                  className={`min-h-[38px] px-3 py-1.5 rounded-xl font-bold transition-all flex items-center gap-1.5 border ${
+                    isCalibrating
+                      ? 'bg-red-600 text-white border-red-500'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-transparent hover:bg-slate-200'
+                  }`}
+                >
+                  <Sliders className="w-3.5 h-3.5" />
+                  <span>{pickLang(lang, 'Kalibrace linií', 'Calibrate lines', 'Linien kalibrieren')}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    captureWallBackground();
+                    setShowCameraTools(false);
+                  }}
+                  className={`min-h-[38px] px-3 py-1.5 rounded-xl font-bold transition-all flex items-center gap-1.5 border ${
+                    wallBgReady
+                      ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 border-blue-300 dark:border-blue-800'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-transparent hover:bg-slate-200'
+                  }`}
+                >
+                  <Crosshair className="w-3.5 h-3.5" />
+                  <span>{pickLang(lang, 'Sken stěny', 'Scan wall', 'Wand scannen')}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (lockedClimber) {
+                      unlockClimber();
+                    } else {
+                      setIsPickingClimber((prev) => !prev);
+                    }
+                    setShowCameraTools(false);
+                  }}
+                  className={`min-h-[38px] px-3 py-1.5 rounded-xl font-bold transition-all flex items-center gap-1.5 border ${
+                    lockedClimber
+                      ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-400 dark:border-emerald-700'
+                      : isPickingClimber
+                      ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border-amber-400'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-transparent hover:bg-slate-200'
+                  }`}
+                >
+                  {lockedClimber ? <Lock className="w-3.5 h-3.5 text-emerald-500" /> : <Unlock className="w-3.5 h-3.5" />}
+                  <span>
+                    {lockedClimber
+                      ? pickLang(lang, 'Odemknout lezce', 'Unlock climber', 'Kletterer lösen')
+                      : pickLang(lang, 'Zafixovat lezce', 'Lock climber', 'Kletterer fixieren')}
+                  </span>
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                void switchCameraFacing();
+                setShowCameraTools(false);
+              }}
+              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold flex items-center gap-1.5 hover:bg-slate-200 transition-colors"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>{pickLang(lang, 'Otočit kameru', 'Flip camera', 'Kamera wechseln')}</span>
+            </button>
+
+            {isAiCameraMode && (
               <button
-                type="submit"
-                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center gap-1"
+                type="button"
+                onClick={() => {
+                  setShowCameraGuide((prev) => !prev);
+                  setShowCameraTools(false);
+                }}
+                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold flex items-center gap-1.5 hover:bg-slate-200 transition-colors"
               >
-                <UserPlus className="w-3.5 h-3.5" />
-                <span>{pickLang(lang, 'Přidat', 'Add', 'Hinzufügen')}</span>
+                <HelpCircle className="w-3.5 h-3.5" />
+                <span>{pickLang(lang, 'Návod', 'Guide', 'Anleitung')}</span>
               </button>
-            </form>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setShowCameraTools(false);
+                void toggleCamera();
+              }}
+              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-red-600/10 hover:bg-red-600/20 text-red-600 dark:text-red-400 border border-red-500/30 font-bold flex items-center gap-1.5 transition-colors"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              <span>{pickLang(lang, 'Vypnout kameru', 'Turn off camera', 'Kamera aus')}</span>
+            </button>
           </div>
         )}
       </div>
+
+      {/* Inline Toast when camera viewfinder is closed (e.g. switching climber + wall length) */}
+      {!cameraActive && calibrationSavedToast && (
+        <div className="flex justify-center pointer-events-none animate-in fade-in">
+          <div className="px-3 py-1 rounded-full bg-emerald-950/90 text-emerald-200 text-[11px] font-bold border border-emerald-500/40 shadow-sm">
+            {calibrationSavedToast}
+          </div>
+        </div>
+      )}
+
+      {/* Dismissible 3-Step AI Camera Setup Guide (only shown first time or via Tools -> Návod) */}
+      {isAiCameraMode && showCameraGuide && !isCameraExpanded && (
+        <div className="p-2.5 rounded-2xl bg-slate-900 text-white border border-slate-800 space-y-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold text-slate-100 flex items-center gap-1.5">
+              <Camera className="w-3.5 h-3.5 text-red-500" />
+              <span>{pickLang(lang, 'Nastavení AI kamery (3 kroky)', 'AI Camera Setup (3 steps)', 'KI-Kamera (3 Schritte)')}</span>
+            </span>
+            <button
+              type="button"
+              onClick={dismissCameraGuide}
+              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-bold text-slate-200 transition-colors"
+            >
+              {pickLang(lang, 'Rozumím', 'Got it', 'OK')}
+            </button>
+          </div>
+          <div className="grid grid-cols-3 gap-1.5 text-[11px] text-slate-300">
+            <div className="p-2 rounded-xl bg-slate-950 border border-slate-800">
+              <span className="font-bold text-red-400">1. </span>
+              {pickLang(lang, 'Celá stěna v záběru', 'Full wall in frame', 'Ganze Wand im Bild')}
+            </div>
+            <div className="p-2 rounded-xl bg-slate-950 border border-slate-800">
+              <span className="font-bold text-emerald-400">2. </span>
+              {pickLang(lang, 'Posuň start & cíl', 'Set start & top lines', 'Start & Ziel setzen')}
+            </div>
+            <div className="p-2 rounded-xl bg-slate-950 border border-slate-800">
+              <span className="font-bold text-amber-400">3. </span>
+              {pickLang(lang, 'Lez — měří samo', 'Climb — auto-times', 'Klettern — Auto-Start')}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Active Solo Headphone Coach Status Strip (normal view) */}
       {isSoloEnabled && !isCameraExpanded && (
@@ -5891,57 +6661,44 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
         </p>
       )}
 
-      {/* Wall Sound Scanner & Recognition Panel (Shown in sound_trigger mode) */}
+      {/* Wall Sound Scanner (compact 1-line bar by default, expands on click or while scanning) */}
       {startMode === 'sound_trigger' && (
-        <div className="p-3.5 sm:p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 text-xs shadow-sm">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <div className="w-8 h-8 rounded-xl bg-red-600/15 text-red-600 dark:text-red-400 flex items-center justify-center shrink-0">
-                <Mic className="w-4 h-4" />
-              </div>
-              <div>
-                <div className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <span>{pickLang(lang, 'Skenování startovního zvuku u stěny', 'Wall Start Sound Scanner', 'Wand-Startton-Scanner')}</span>
-                  {scannedSoundProfile && (
-                    <span className="text-[11px] font-mono font-bold text-emerald-600 dark:text-emerald-400">
-                      · {scannedSoundProfile.peakFreqHz} Hz
-                    </span>
-                  )}
-                </div>
-                <p className="text-[11px] text-slate-500">
-                  {scannedSoundProfile
-                    ? pickLang(
-                        lang,
-                        `Uložen profil pípáku stěny (hluk okolí ${scannedSoundProfile.ambientRms}, cílový tón ${scannedSoundProfile.peakFreqHz} Hz)`,
-                        `Wall beeper saved (ambient ${scannedSoundProfile.ambientRms}, target ${scannedSoundProfile.peakFreqHz} Hz)`,
-                        `Signalton gespeichert (Umgebung ${scannedSoundProfile.ambientRms}, Ziel ${scannedSoundProfile.peakFreqHz} Hz)`
-                      )
-                    : pickLang(
-                        lang,
-                        'Nejprve naskenujte zvuk startu přímo u stěny, aby časomíra ignorovala běžný hluk v hale.',
-                        'First scan the wall start tone so the timer ignores gym background noise.',
-                        'Scannen Sie zuerst den Startton an der Wand, damit Hallenlärm ignoriert wird.'
-                      )}
-                </p>
-              </div>
-            </div>
+        <div className="px-3 py-2 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5 text-xs shadow-sm">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setShowSoundScanner((prev) => !prev)}
+              className="flex items-center gap-2 min-w-0 text-left"
+            >
+              <Mic className="w-4 h-4 text-red-500 shrink-0" />
+              <span className="font-bold text-slate-900 dark:text-white truncate">
+                {scannedSoundProfile
+                  ? pickLang(lang, `Pípák stěny (${scannedSoundProfile.peakFreqHz} Hz)`, `Wall beep (${scannedSoundProfile.peakFreqHz} Hz)`, `Wandton (${scannedSoundProfile.peakFreqHz} Hz)`)
+                  : pickLang(lang, 'Pípák stěny (nenaskenován)', 'Wall beeper (not scanned)', 'Wandton (nicht gescannt)')}
+              </span>
+              {micActive && (
+                <span className="text-[11px] font-mono font-bold text-emerald-600 dark:text-emerald-400 shrink-0">
+                  {liveSoundMetrics.matchPct}%
+                </span>
+              )}
+            </button>
 
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
                 onClick={startWallSoundScan}
                 disabled={soundScanState !== 'idle'}
-                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold flex items-center gap-1.5 transition-all disabled:opacity-60 shadow-sm"
+                className="min-h-[34px] px-2.5 py-1 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold flex items-center gap-1 transition-all disabled:opacity-60"
               >
                 <Volume2 className="w-3.5 h-3.5" />
                 <span>
                   {soundScanState === 'sampling_ambient'
-                    ? pickLang(lang, '1/2 Měřím hluk...', '1/2 Measuring noise...', '1/2 Messe Rauschen...')
+                    ? pickLang(lang, '1/2 Hluk...', '1/2 Noise...', '1/2 Rauschen...')
                     : soundScanState === 'listening_signal'
-                    ? pickLang(lang, '2/2 Spusťte pípnutí!', '2/2 Trigger beep!', '2/2 Piepton auslösen!')
+                    ? pickLang(lang, '2/2 Pípněte!', '2/2 Beep!', '2/2 Piepen!')
                     : scannedSoundProfile
-                    ? pickLang(lang, 'Přeskenovat zvuk', 'Rescan sound', 'Ton neu scannen')
-                    : pickLang(lang, 'Naskenovat zvuk stěny', 'Scan wall sound', 'Wandton scannen')}
+                    ? pickLang(lang, 'Přeskenovat', 'Rescan', 'Neu')
+                    : pickLang(lang, 'Naskenovat', 'Scan', 'Scannen')}
                 </span>
               </button>
 
@@ -5949,7 +6706,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 <button
                   type="button"
                   onClick={clearScannedSoundProfile}
-                  className="min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-red-600 font-bold"
+                  className="min-h-[34px] px-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-red-600 font-bold"
                   title={pickLang(lang, 'Vymazat naskenovaný zvuk', 'Clear scanned sound', 'Gescannten Ton löschen')}
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -5958,63 +6715,59 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
             </div>
           </div>
 
-          {soundScanStatus && (
-            <div
-              className={`p-2.5 rounded-xl border text-[11px] font-bold ${
-                soundScanState === 'listening_signal'
-                  ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 animate-pulse'
-                  : scannedSoundProfile && soundScanStatus.startsWith('✓')
-                  ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
-                  : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
-              }`}
-            >
-              {soundScanStatus}
-            </div>
-          )}
-
-          {micError && (
-            <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-amber-600 text-[11px]">
-              {micError}
-            </div>
-          )}
-
-          {/* Live Microphone Spectrum / Match Bar */}
-          {micActive && (
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
-                <span>
-                  {scannedSoundProfile
-                    ? pickLang(
-                        lang,
-                        `Shoda se zvukem stěny (${scannedSoundProfile.peakFreqHz} Hz)`,
-                        `Match with wall sound (${scannedSoundProfile.peakFreqHz} Hz)`,
-                        `Übereinstimmung (${scannedSoundProfile.peakFreqHz} Hz)`
-                      )
-                    : pickLang(lang, 'Živá úroveň mikrofonu', 'Live microphone level', 'Live-Mikrofonpegel')}
-                </span>
-                <span className="font-bold text-slate-700 dark:text-slate-300">
-                  {liveSoundMetrics.freqHz > 0 ? `${liveSoundMetrics.freqHz} Hz · ` : ''}
-                  {liveSoundMetrics.matchPct}%
-                </span>
-              </div>
-              <div className="h-2 w-full bg-slate-100 dark:bg-slate-950 rounded-full overflow-hidden border border-slate-200 dark:border-slate-800">
+          {(showSoundScanner || soundScanState !== 'idle' || Boolean(soundScanStatus) || Boolean(micError)) && (
+            <div className="space-y-2 pt-1.5 border-t border-slate-100 dark:border-slate-800">
+              {soundScanStatus && (
                 <div
-                  className={`h-full rounded-full transition-all duration-75 ${
-                    liveSoundMetrics.matchPct >= 90
-                      ? 'bg-emerald-500'
-                      : liveSoundMetrics.matchPct >= 50
-                      ? 'bg-amber-500'
-                      : 'bg-red-500'
+                  className={`p-2 rounded-xl border text-[11px] font-bold ${
+                    soundScanState === 'listening_signal'
+                      ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 animate-pulse'
+                      : scannedSoundProfile && soundScanStatus.startsWith('✓')
+                      ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
                   }`}
-                  style={{ width: `${Math.min(100, liveSoundMetrics.matchPct)}%` }}
-                />
-              </div>
+                >
+                  {soundScanStatus}
+                </div>
+              )}
+
+              {micError && (
+                <div className="p-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 text-amber-600 text-[11px]">
+                  {micError}
+                </div>
+              )}
+
+              {micActive && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] font-mono text-slate-500">
+                    <span>
+                      {scannedSoundProfile
+                        ? pickLang(lang, `Shoda (${scannedSoundProfile.peakFreqHz} Hz)`, `Match (${scannedSoundProfile.peakFreqHz} Hz)`, `Signal (${scannedSoundProfile.peakFreqHz} Hz)`)
+                        : pickLang(lang, 'Mikrofon', 'Microphone', 'Mikrofon')}
+                    </span>
+                    <span className="font-bold text-slate-700 dark:text-slate-300">
+                      {liveSoundMetrics.freqHz > 0 ? `${liveSoundMetrics.freqHz} Hz · ` : ''}
+                      {liveSoundMetrics.matchPct}%
+                    </span>
+                  </div>
+                  <div className="h-2 w-full bg-slate-100 dark:bg-slate-950 rounded-full overflow-hidden border border-slate-200 dark:border-slate-800">
+                    <div
+                      className={`h-full rounded-full transition-all duration-75 ${
+                        liveSoundMetrics.matchPct >= 90
+                          ? 'bg-emerald-500'
+                          : liveSoundMetrics.matchPct >= 50
+                          ? 'bg-amber-500'
+                          : 'bg-red-500'
+                      }`}
+                      style={{ width: `${Math.min(100, liveSoundMetrics.matchPct)}%` }}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
       )}
-
-      {/* Direct On-Screen Calibration Active — controls sit inside the camera viewfinder (zero scrolling needed!) */}
 
       {/* Main Screen: Active Camera Viewport OR Clean Athletic Digital Card */}
       {cameraActive ? (
@@ -6026,112 +6779,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               : 'space-y-2'
           }
         >
-          {/* Status Bar OUTSIDE the video frame (removed cleanly when expanded fullscreen) */}
-          {!isCameraExpanded && (
-            <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900 border-slate-800 text-xs p-2.5 rounded-2xl border">
-              <div className="flex items-center gap-2">
-                {isRecording ? (
-                  <div className="px-2.5 py-1 rounded-full bg-red-600 text-white font-mono font-black text-xs uppercase flex items-center gap-1.5 shadow-sm animate-pulse">
-                    <span className="w-2 h-2 rounded-full bg-white animate-ping" />
-                    <span>REC {(elapsedMs / 1000).toFixed(1)}s</span>
-                  </div>
-                ) : (
-                    <div className="px-2.5 py-1 rounded-full bg-slate-800 text-emerald-400 font-mono text-[11px] font-bold border border-emerald-500/30 flex items-center gap-1.5">
-                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                      <span>
-                        {pickLang(lang, 'HLEDÁČEK', 'VIEWFINDER', 'SUCHER')} (
-                        {facingMode === 'environment'
-                          ? pickLang(lang, 'Zadní', 'Back', 'Rückkamera')
-                          : pickLang(lang, 'Přední', 'Front', 'Frontkamera')}
-                        )
-                      </span>
-                      {cameraFovBadge && (
-                        <span className="text-[10px] text-sky-300 font-semibold border-l border-slate-700 pl-1.5">
-                          {cameraFovBadge}
-                        </span>
-                      )}
-                    </div>
-                  )}
-
-                  {isAiCameraMode && (
-                    <span
-                      className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
-                        poseEngineState === 'mediapipe'
-                          ? 'bg-emerald-950/70 border-emerald-500/40 text-emerald-300'
-                          : poseEngineState === 'loading'
-                          ? 'bg-amber-950/70 border-amber-500/40 text-amber-300'
-                          : 'bg-slate-800 border-slate-700 text-slate-300'
-                      }`}
-                    >
-                      {poseEngineState === 'mediapipe'
-                        ? pickLang(lang, '🧠 AI Kostra', '🧠 AI Skeleton', '🧠 KI-Skelett')
-                        : poseEngineState === 'loading'
-                        ? pickLang(lang, '⏳ Načítám AI...', '⏳ Loading AI...', '⏳ Lade KI...')
-                        : pickLang(lang, 'Záložní detekce', 'Fallback tracking', 'Fallback-Erkennung')}
-                    </span>
-                  )}
-
-                  {isFalseStart && (
-                    <div className="px-2.5 py-1 bg-red-600 text-white font-black text-xs uppercase rounded-full shadow-sm animate-bounce">
-                      {pickLang(lang, 'ULITÝ START!', 'FALSE START!', 'FEHLSTART!')}
-                    </div>
-                  )}
-
-                  <span className="text-slate-400 text-[11px] font-medium hidden sm:inline">
-                    {categoryName} ({routeDef.heightMeters}m)
-                  </span>
-                </div>
-
-                {/* Real-time AI Kamera Limb Coordinates */}
-                <div className="flex items-center gap-1.5 text-[11px] font-mono">
-                  {isAiCameraMode && (
-                    <>
-                      <div
-                        className={`px-2 py-0.5 rounded-lg border flex items-center gap-1 ${
-                          trackedPose.active
-                            ? 'bg-emerald-950/60 border-emerald-500/50 text-emerald-300'
-                            : 'bg-slate-950 border-slate-800 text-slate-500'
-                        }`}
-                        title={pickLang(lang, 'Pozice nohy (zelená tečka)', 'Foot position (green dot)', 'Fußposition (grüner Punkt)')}
-                      >
-                        <span className="w-2 h-2 rounded-full bg-emerald-400" />
-                        <span>{trackedPose.active ? `${Math.round(trackedPose.foot.y)}%` : '—'}</span>
-                      </div>
-                      <div
-                        className={`px-2 py-0.5 rounded-lg border flex items-center gap-1 ${
-                          trackedPose.active
-                            ? 'bg-blue-950/60 border-blue-500/50 text-blue-300'
-                            : 'bg-slate-950 border-slate-800 text-slate-500'
-                        }`}
-                        title={pickLang(lang, 'Pozice těla (modrá tečka)', 'Body position (blue dot)', 'Körperposition (blauer Punkt)')}
-                      >
-                        <span className="w-2 h-2 rounded-full bg-blue-400" />
-                        <span>{trackedPose.active ? `${Math.round(trackedPose.body.y)}%` : '—'}</span>
-                      </div>
-                      <div
-                        className={`px-2 py-0.5 rounded-lg border flex items-center gap-1 ${
-                          trackedPose.active
-                            ? 'bg-red-950/60 border-red-500/50 text-red-300'
-                            : 'bg-slate-950 border-slate-800 text-slate-500'
-                        }`}
-                        title={pickLang(lang, 'Pozice rukou (červená tečka)', 'Hand position (red dot)', 'Handposition (roter Punkt)')}
-                      >
-                        <span className="w-2 h-2 rounded-full bg-red-400" />
-                        <span>{trackedPose.active ? `${Math.round(trackedPose.hands.y)}%` : '—'}</span>
-                      </div>
-                    </>
-                  )}
-
-                  {!isRunning && elapsedMs === 0 && (
-                    <div className="px-2.5 py-0.5 rounded-lg bg-black text-white font-mono font-bold text-xs border border-white/20">
-                      00.000s
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* ACTIVE CAMERA HUD VIEWPORT – Supports Fullscreen between TopBar & BottomTabBar + Touch Gestures */}
+            {/* ACTIVE CAMERA HUD VIEWPORT – Compact on mobile so Start stays visible without scrolling */}
             <div
               ref={viewportRef}
               onClick={handleViewfinderClick}
@@ -6143,10 +6791,10 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 isCameraExpanded
                   ? 'flex-1 min-h-0 w-full rounded-none border-0 touch-none'
                   : cameraFit === 'contain'
-                  ? `w-full h-[68vh] min-h-[520px] max-h-[820px] rounded-3xl border-2 border-slate-800 shadow-2xl hover:ring-2 hover:ring-red-500/40 ${
+                  ? `w-full h-[44vh] min-h-[250px] max-h-[380px] sm:h-[54vh] sm:min-h-[360px] sm:max-h-[580px] rounded-3xl border-2 border-slate-800 shadow-2xl ${
                       draggingLine ? 'touch-none' : 'touch-pan-y'
                     }`
-                  : `w-full aspect-[4/3] sm:aspect-video rounded-3xl border-2 border-slate-800 shadow-2xl hover:ring-2 hover:ring-red-500/40 ${
+                  : `w-full aspect-[4/3] sm:aspect-video max-h-[44vh] sm:max-h-[56vh] rounded-3xl border-2 border-slate-800 shadow-2xl ${
                       draggingLine ? 'touch-none' : 'touch-pan-y'
                     }`
               }`}
@@ -6163,6 +6811,88 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 }`}
               />
               <canvas ref={canvasRef} className="hidden" />
+
+              {/* Subtle Top-Left Corner Status Pill (REC / AI Pose / Wall Length in Fullscreen / False Start) */}
+              {(isRecording || isAiCameraMode || isFalseStart || isCameraExpanded) && (
+                <div className="pointer-events-none absolute top-2.5 left-2.5 z-20 flex items-center gap-1.5">
+                  {isCameraExpanded && (
+                    <div className="px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-sm text-[10px] font-black border border-white/20 text-white">
+                      <span className="text-red-400">{routeDef.heightMeters.toFixed(0)}m</span>
+                      {currentCategory === 'youth_u15' ? ' U15' : currentCategory === 'youth_u13' ? ' U13' : ''}
+                    </div>
+                  )}
+                  {isRecording && (
+                    <div className="px-2 py-0.5 rounded-full bg-red-600/90 text-white font-mono font-black text-[10px] uppercase flex items-center gap-1 shadow-sm animate-pulse">
+                      <span className="w-1.5 h-1.5 rounded-full bg-white animate-ping" />
+                      <span>REC {(elapsedMs / 1000).toFixed(1)}s</span>
+                    </div>
+                  )}
+                  {isAiCameraMode && !isRecording && (
+                    <div
+                      className={`px-2 py-0.5 rounded-full backdrop-blur-sm text-[10px] font-bold border ${
+                        poseEngineState === 'mediapipe'
+                          ? 'bg-black/55 border-emerald-400/40 text-emerald-300'
+                          : poseEngineState === 'loading'
+                          ? 'bg-black/55 border-amber-400/40 text-amber-300'
+                          : 'bg-black/55 border-white/20 text-slate-300'
+                      }`}
+                    >
+                      {poseEngineState === 'mediapipe'
+                        ? pickLang(lang, '● AI Kostra', '● AI Pose', '● KI-Pose')
+                        : poseEngineState === 'loading'
+                        ? pickLang(lang, '⏳ Načítám AI', '⏳ Loading AI', '⏳ Lade KI')
+                        : pickLang(lang, '● Záložní', '● Fallback', '● Fallback')}
+                    </div>
+                  )}
+                  {isFalseStart && (
+                    <div className="px-2 py-0.5 rounded-full bg-red-600 text-white font-black text-[10px] uppercase shadow-sm animate-bounce">
+                      {pickLang(lang, 'ULITÝ START!', 'FALSE START!', 'FEHLSTART!')}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Top-Right Inside Camera Viewport: Optional Telemetry + Fullscreen Expand/Exit Button */}
+              <div className="absolute top-2.5 right-2.5 z-30 flex items-center gap-1.5">
+                {isAiCameraMode && showPoseTelemetry && (
+                  <div className="pointer-events-none px-2 py-0.5 rounded-full bg-black/60 backdrop-blur-sm border border-white/15 font-mono text-[10px] text-slate-200 flex items-center gap-1.5">
+                    <span className="text-emerald-300">{trackedPose.active ? `${Math.round(trackedPose.foot.y)}%` : '—'}</span>
+                    <span className="text-blue-300">{trackedPose.active ? `${Math.round(trackedPose.body.y)}%` : '—'}</span>
+                    <span className="text-red-300">{trackedPose.active ? `${Math.round(trackedPose.hands.y)}%` : '—'}</span>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  data-no-gesture="true"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setShowModeMenu(false);
+                    setShowCameraTools(false);
+                    setIsCameraExpanded((prev) => !prev);
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-black/65 hover:bg-black/85 text-white text-[11px] font-bold border border-white/25 shadow-lg backdrop-blur-sm flex items-center gap-1 transition-colors"
+                  title={
+                    isCameraExpanded
+                      ? pickLang(lang, 'Zmenšit kameru', 'Exit fullscreen', 'Vollbild verlassen')
+                      : pickLang(lang, 'Roztáhnout kameru přes celý displej', 'Expand camera fullscreen', 'Kamera im Vollbild')
+                  }
+                  aria-label={
+                    isCameraExpanded
+                      ? pickLang(lang, 'Zmenšit kameru', 'Exit fullscreen', 'Vollbild verlassen')
+                      : pickLang(lang, 'Celý displej', 'Fullscreen', 'Vollbild')
+                  }
+                >
+                  {isCameraExpanded ? (
+                    <>
+                      <Minimize2 className="w-3.5 h-3.5 text-emerald-400" />
+                      <span>{pickLang(lang, 'Zmenšit', 'Exit Full', 'Verkleinern')}</span>
+                    </>
+                  ) : (
+                    <Expand className="w-3.5 h-3.5 text-white" />
+                  )}
+                </button>
+              </div>
 
               {/* Live Swipe Direction Preview Badge */}
               {swipePreview && (
@@ -6249,30 +6979,6 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                 </div>
               )}
 
-              {/* Quick Tap Action Floating Badge at Top (hidden during fullscreen expanded mode and line calibration) */}
-              {!isCameraExpanded && !(isAiCameraMode && (isCalibrating || editingLine)) && (
-                <div className="absolute top-3 left-3 right-3 flex items-center justify-center pointer-events-none z-20">
-                  <div className="px-3 py-1 rounded-full bg-slate-950/80 text-white/90 text-[11px] font-bold border border-white/20 shadow-md backdrop-blur-sm flex items-center gap-1.5">
-                    <Play className="w-3 h-3 fill-current text-red-500" />
-                    <span>
-                      👆 {pickLang(lang, 'Klepněte pro', 'Tap to', 'Tippen für')}{' '}
-                      <strong className="text-white">
-                        {isRunning
-                          ? pickLang(lang, 'DOHMAT (STOP)', 'FINISH (STOP)', 'ZIEL (STOPP)')
-                          : countdownState === 'armed' ||
-                            countdownState === 'marks' ||
-                            countdownState === 'ready' ||
-                            countdownState === 'beeps'
-                          ? pickLang(lang, 'ZRUŠENÍ STARTU', 'CANCEL START', 'START ABBRECHEN')
-                          : isAiCameraMode && ifscStartWithCamera
-                          ? 'IFSC START + AI'
-                          : pickLang(lang, 'START ČASOMÍRY', 'START TIMER', 'TIMER STARTEN')}
-                      </strong>
-                    </span>
-                  </div>
-                </div>
-              )}
-
               {/* Calibration Live Toast inside Viewfinder (no scrolling to read confirmation) */}
               {calibrationSavedToast && !swipePreview && (
                 <div className="absolute top-3 left-3 right-3 flex justify-center pointer-events-none z-40">
@@ -6280,23 +6986,6 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     {calibrationSavedToast}
                   </div>
                 </div>
-              )}
-
-              {/* Floating Expand/Collapse Button right inside Viewfinder for easy 1-tap reach on phone */}
-              {!isCameraExpanded && !isCalibrating && !editingLine && (
-                <button
-                  type="button"
-                  data-no-gesture="true"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setIsCameraExpanded(true);
-                  }}
-                  className="absolute bottom-3 right-3 z-30 px-2.5 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-900 text-white text-[11px] font-bold border border-white/20 shadow-lg backdrop-blur-sm flex items-center gap-1.5 transition-all active:scale-95"
-                  title={pickLang(lang, 'Roztáhnout kameru přes celý displej', 'Expand camera fullscreen', 'Kamera im Vollbild')}
-                >
-                  <Expand className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>{pickLang(lang, 'Celý displej', 'Fullscreen', 'Vollbild')}</span>
-                </button>
               )}
 
               {/* Picking Climber Prompt Toast */}
@@ -6400,54 +7089,23 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   </div>
                 )}
 
-              {/* Floating Lock/Unlock & 1-Tap Climber Switcher inside Fullscreen Camera */}
+              {/* Floating Inline Rotating Climber Cylinder & Lock/Unlock inside Fullscreen Camera */}
               {isCameraExpanded && !isCalibrating && !editingLine && !finishedRun && (
                 <div
                   data-no-gesture="true"
                   onClick={(e) => e.stopPropagation()}
-                  className="absolute bottom-3 left-3 z-30 flex flex-wrap items-center gap-1.5"
+                  className="absolute bottom-3 left-3 right-14 z-30 flex flex-wrap items-center gap-1.5"
                 >
-                  {showClimberSwitcher && (
-                    <div className="absolute bottom-full mb-2 left-0 w-64 p-2 rounded-2xl bg-slate-950/95 border border-white/20 backdrop-blur-md shadow-2xl space-y-1.5">
-                      <div className="text-[10px] font-bold text-slate-400 uppercase px-1">
-                        {pickLang(lang, 'Přepnout lezce', 'Switch climber', 'Kletterer wechseln')}
-                      </div>
-                      <div className="max-h-40 overflow-y-auto space-y-1">
-                        {climberProfiles.map((p) => (
-                          <button
-                            key={p.id}
-                            type="button"
-                            onClick={() => handleSwitchClimber(p.id)}
-                            className={`w-full px-2.5 py-1.5 rounded-xl text-left text-xs font-bold flex items-center justify-between ${
-                              p.id === profile.id
-                                ? 'bg-red-600 text-white'
-                                : 'bg-slate-900 hover:bg-slate-800 text-slate-200'
-                            }`}
-                          >
-                            <span className="truncate">
-                              {p.flagEmoji || '🧗'} {p.name}
-                            </span>
-                            {p.id === profile.id && <Check className="w-3.5 h-3.5 shrink-0" />}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
+                  <ClimberCylinderRoller
+                    profiles={climberProfiles}
+                    activeProfile={profile}
                     disabled={isRunning}
-                    onClick={() => {
-                      setClimberProfiles(getAllProfiles());
-                      setShowClimberSwitcher((prev) => !prev);
-                    }}
-                    className="px-2.5 py-1.5 rounded-xl text-[11px] font-bold border border-white/20 bg-slate-950/85 hover:bg-slate-900 text-white shadow-lg backdrop-blur-sm flex items-center gap-1.5 transition-all active:scale-95 disabled:opacity-50"
-                    title={pickLang(lang, 'Rychle přepnout lezce pro další pokus', 'Switch climber for next run', 'Kletterer schnell wechseln')}
-                  >
-                    <span>{profile.flagEmoji || '🧗'}</span>
-                    <span className="max-w-[90px] truncate">{profile.name}</span>
-                    <ChevronDown className="w-3 h-3 text-slate-400" />
-                  </button>
+                    flash={climberSwitchFlash}
+                    lang={lang}
+                    darkOverlay
+                    className="min-w-[155px] w-fit max-w-full sm:max-w-[340px]"
+                    onStep={stepClimber}
+                  />
 
                   {isAiCameraMode && (
                     <button
@@ -7198,122 +7856,269 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
             )}
           </div>
 
-          {/* Active Segment Banner when measuring a Training Segment */}
-          {isSegmentTraining && (
-            <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-300 dark:border-blue-800 text-xs">
-              <div className="flex items-center gap-2 text-blue-900 dark:text-blue-200 font-bold">
-                <Target className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
-                <span>
-                  {pickLang(lang, 'Měření úseku:', 'Segment timing:', 'Abschnittsmessung:')} {activeSegment.label} (
-                  {isFlyingHandStart
-                    ? pickLang(lang, 'letmý start rukou', 'flying hand start', 'fliegender Handstart')
-                    : pickLang(lang, 'start nohou ze země', 'foot start from pad', 'Fußstart vom Block')}
-                  ) · {pickLang(lang, 'Odděleno od PB celé stěny', 'Separate from full-wall PB', 'Getrennt vom Gesamt-PB')}
+          {/* Active Segment Banner when measuring a Training Segment (swipe sideways or tap X to hide) */}
+          {isSegmentTraining && dismissedSegmentId !== activeSegment.segmentId && (
+            <SwipeDismissible onDismiss={() => setDismissedSegmentId(activeSegment.segmentId)}>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-300 dark:border-blue-800 text-xs">
+                <div className="flex items-center gap-2 text-blue-900 dark:text-blue-200 font-bold">
+                  <Target className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                  <span>
+                    {activeSegment.label} · {isFlyingHandStart ? pickLang(lang, 'Ruka', 'Hand', 'Hand') : pickLang(lang, 'Noha', 'Foot', 'Fuß')}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const nextHeadphone = !activeSegment.headphoneStart;
+                      const next = { ...activeSegment, headphoneStart: nextHeadphone };
+                      saveWallSegmentConfig(next);
+                      onWallSegmentChange?.(next);
+                      if (nextHeadphone) {
+                        startHeadphoneRemoteControl({
+                          title: pickLang(
+                            lang,
+                            `Fifteen · Úsek ${activeSegment.label}`,
+                            `Fifteen · Segment ${activeSegment.label}`,
+                            `Fifteen · Abschnitt ${activeSegment.label}`
+                          ),
+                          artist: pickLang(lang, 'Klepněte na sluchátko pro START', 'Click headphone button to START', 'Kopfhörer-Taste für START drücken'),
+                          onPrimary: () => {
+                            triggerSoloStartRef.current(false);
+                          },
+                        });
+                      }
+                    }}
+                    className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition-colors ${
+                      activeSegment.headphoneStart
+                        ? 'bg-blue-600 border-blue-500 text-white shadow-sm'
+                        : 'bg-white dark:bg-slate-900 border-blue-300 dark:border-blue-700 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60'
+                    }`}
+                    title={pickLang(lang, 'Přepnout startování kliknutím na sluchátko', 'Toggle headphone-click start', 'Kopfhörer-Start umschalten')}
+                  >
+                    <Headphones className="w-3.5 h-3.5" />
+                    <span>{pickLang(lang, 'Sluchátko', 'Headphone', 'Kopfhörer')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      saveWallSegmentConfig(DEFAULT_WALL_SEGMENT_CONFIG);
+                      onWallSegmentChange?.(DEFAULT_WALL_SEGMENT_CONFIG);
+                    }}
+                    className="px-2.5 py-1 rounded-xl bg-white dark:bg-slate-900 border border-blue-300 dark:border-blue-700 text-blue-700 dark:text-blue-300 text-[11px] font-bold hover:bg-blue-100 dark:hover:bg-blue-900/60"
+                  >
+                    {pickLang(lang, 'Celá stěna', 'Full wall', 'Ganze Wand')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDismissedSegmentId(activeSegment.segmentId)}
+                    aria-label={pickLang(lang, 'Zavřít', 'Close', 'Schließen')}
+                    title={pickLang(lang, 'Skrýt lištu (nebo potáhněte do strany)', 'Hide bar (or swipe sideways)', 'Ausblenden (oder zur Seite wischen)')}
+                    className="p-1 rounded-lg text-blue-500 hover:text-blue-700 dark:text-blue-300 dark:hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            </SwipeDismissible>
+          )}
+
+          {/* Helper Banner OUTSIDE the video frame (swipe sideways or tap X to close) */}
+          {!isCameraExpanded && showTimerHints && !dismissedHintsForSession && (
+            <SwipeDismissible onDismiss={dismissTimerHintsBanner}>
+              <div className="relative flex flex-col gap-1.5 p-3 pr-8 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300">
+                <button
+                  type="button"
+                  onClick={dismissTimerHintsBanner}
+                  aria-label={pickLang(lang, 'Zavřít nápovědu', 'Close hints', 'Hinweise schließen')}
+                  title={pickLang(lang, 'Zavřít (nebo potáhněte do strany)', 'Close (or swipe sideways)', 'Schließen (oder zur Seite wischen)')}
+                  className="absolute top-2 right-2 p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+                <div className="flex flex-col sm:flex-row items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Target className="w-4 h-4 text-emerald-500 shrink-0" />
+                    <span>
+                      {isAiCameraMode
+                        ? `${
+                            isFlyingHandStart
+                              ? pickLang(lang, '🔵 Start úseku – Ruka', '🔵 Segment Start – Hand', '🔵 Abschnitt-Start – Hand')
+                              : pickLang(lang, '🟢 Start', '🟢 Start', '🟢 Start')
+                          } (${startZoneY}%) → ${
+                            hasSplit2Gate
+                              ? `5m (${split1ZoneY}%) → 10m (${split2ZoneY}%) → `
+                              : hasSplit1Gate
+                              ? `🔵 5m (${split1ZoneY}%) → `
+                              : ''
+                          }${pickLang(lang, '🔴 Cíl', '🔴 Finish', '🔴 Ziel')} (${finishZoneY}%) · ${pickLang(
+                            lang,
+                            'Podržením Spodní/Horní linie ji upravíte',
+                            'Long-press Bottom/Top line to adjust',
+                            'Untere/Obere Linie gedrückt halten zum Anpassen'
+                          )}${ifscStartWithCamera && !isFlyingHandStart ? pickLang(lang, ' · IFSC ZAP', ' · IFSC ON', ' · IFSC AN') : ''}`
+                        : pickLang(
+                            lang,
+                            'Kamera nahrává video výlezu. Klepnutím na displej spustíte nebo zastavíte časomíru.',
+                            'Camera records the climb. Tap screen to start or stop timer.',
+                            'Kamera nimmt den Lauf auf. Zum Starten/Stoppen Display antippen.'
+                          )}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+                    {isAiCameraMode ? (
+                      <span className="text-emerald-600 dark:text-emerald-400 font-bold">
+                        {poseEngineState === 'mediapipe'
+                          ? pickLang(lang, '● AI Kostra (MediaPipe: Noha / Tělo / Ruka)', '● AI Skeleton (MediaPipe: Foot / Body / Hand)', '● KI-Skelett (MediaPipe: Fuß / Körper / Hand)')
+                          : poseEngineState === 'loading'
+                          ? pickLang(lang, '● Načítám AI rozpoznávání postavy...', '● Loading AI pose detection...', '● Lade KI-Pose-Erkennung...')
+                          : pickLang(lang, '● Záložní detekce pohybu', '● Fallback motion tracking', '● Fallback-Bewegungserkennung')}
+                      </span>
+                    ) : (
+                      <span>{pickLang(lang, 'Pouze videozáznam bez AI detekce', 'Video recording only (no AI tracking)', 'Nur Videoaufnahme ohne KI-Tracking')}</span>
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-3 gap-y-1 pt-1 border-t border-slate-100 dark:border-slate-800 text-[10px] text-slate-500 dark:text-slate-400 font-semibold">
+                  <span>{pickLang(lang, 'Gesta jen v režimu Celý displej:', 'Fullscreen gestures only:', 'Gesten nur im Vollbild:')}</span>
+                  <span>{pickLang(lang, '← Doleva: Uložit', '← Left: Save', '← Links: Speichern')}</span>
+                  <span>{pickLang(lang, '2× → Dvěma prsty doprava: Smazat', '2× → Two fingers right: Delete', '2× → Zwei Finger rechts: Löschen')}</span>
+                  <span>{pickLang(lang, '↑ Nahoru: Restart', '↑ Up: Restart', '↑ Hoch: Neustart')}</span>
+                  <span>{pickLang(lang, '↓ Dolů: Zpět', '↓ Down: Back', '↓ Runter: Zurück')}</span>
+                </div>
+              </div>
+            </SwipeDismissible>
+          )}
+        </div>
+      ) : startMode === 'manual_entry' ? (
+        /* INLINE MANUAL TIME ENTRY CARD (bound to active climber + selected wall length) */
+        <form
+          onSubmit={handleSaveManualEntry}
+          className="relative rounded-3xl bg-slate-950 text-white p-4 sm:p-6 border border-slate-800 shadow-2xl space-y-3.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-1.5 font-bold text-slate-300">
+              <Edit3 className="w-3.5 h-3.5 text-red-500" />
+              <span>{pickLang(lang, 'Ruční zápis času', 'Manual time entry', 'Manuelle Zeiteingabe')}</span>
+            </div>
+            <div className="flex items-center gap-1.5 font-mono text-[11px] font-black">
+              <span className="px-2 py-0.5 rounded-lg bg-red-600/20 text-red-300 border border-red-500/30">
+                {routeDef.heightMeters.toFixed(0)}m
+                {currentCategory === 'youth_u15' ? ' U15' : currentCategory === 'youth_u13' ? ' U13' : ''}
+              </span>
+              {isSegmentTraining && (
+                <span className="px-2 py-0.5 rounded-lg bg-blue-600/20 text-blue-300 border border-blue-500/30">
+                  {activeSegment.label}
                 </span>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const nextHeadphone = !activeSegment.headphoneStart;
-                    const next = { ...activeSegment, headphoneStart: nextHeadphone };
-                    saveWallSegmentConfig(next);
-                    onWallSegmentChange?.(next);
-                    if (nextHeadphone) {
-                      startHeadphoneRemoteControl({
-                        title: pickLang(
-                          lang,
-                          `Fifteen · Úsek ${activeSegment.label}`,
-                          `Fifteen · Segment ${activeSegment.label}`,
-                          `Fifteen · Abschnitt ${activeSegment.label}`
-                        ),
-                        artist: pickLang(lang, 'Klepněte na sluchátko pro START', 'Click headphone button to START', 'Kopfhörer-Taste für START drücken'),
-                        onPrimary: () => {
-                          triggerSoloStartRef.current(false);
-                        },
-                      });
-                    }
-                  }}
-                  className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold flex items-center gap-1 transition-colors ${
-                    activeSegment.headphoneStart
-                      ? 'bg-blue-600 border-blue-500 text-white shadow-sm'
-                      : 'bg-white dark:bg-slate-900 border-blue-300 dark:border-blue-700 text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60'
-                  }`}
-                  title={pickLang(lang, 'Přepnout startování kliknutím na sluchátko', 'Toggle headphone-click start', 'Kopfhörer-Start umschalten')}
-                >
-                  <Headphones className="w-3.5 h-3.5" />
-                  <span>{pickLang(lang, 'Sluchátko', 'Headphone', 'Kopfhörer')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    saveWallSegmentConfig(DEFAULT_WALL_SEGMENT_CONFIG);
-                    onWallSegmentChange?.(DEFAULT_WALL_SEGMENT_CONFIG);
-                  }}
-                  className="px-2.5 py-1 rounded-xl bg-white dark:bg-slate-900 border border-blue-300 dark:border-blue-700 text-blue-700 dark:text-blue-300 text-[11px] font-bold hover:bg-blue-100 dark:hover:bg-blue-900/60"
-                >
-                  {pickLang(lang, 'Přepnout na celou stěnu', 'Switch to full wall', 'Auf ganze Wand wechseln')}
-                </button>
-              </div>
+              )}
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <label className="text-[11px] font-bold text-slate-400 block text-center uppercase tracking-wider">
+              {pickLang(lang, 'Naměřený čas (sekundy)', 'Measured time (seconds)', 'Gemessene Zeit (Sekunden)')}
+            </label>
+            <div className="relative max-w-xs mx-auto">
+              <input
+                type="text"
+                inputMode="decimal"
+                autoFocus
+                value={manualEntryTime}
+                onChange={(e) => setManualEntryTime(e.target.value)}
+                placeholder="6.420"
+                className="w-full py-3 px-4 pr-10 rounded-2xl bg-slate-900 border border-slate-700 focus:border-red-500 text-center font-mono tabular-nums text-4xl sm:text-5xl font-black text-white outline-none transition-colors"
+              />
+              <span className="absolute right-4 top-1/2 -translate-y-1/2 font-mono font-bold text-lg text-slate-500 pointer-events-none">
+                s
+              </span>
+            </div>
+          </div>
+
+          {/* Compact optional controls row */}
+          <div className="flex flex-wrap items-center justify-center gap-1.5 text-xs">
+            {(hasSplit1Gate || hasSplit2Gate) && (
+              <button
+                type="button"
+                onClick={() => setManualEntryShowSplits((prev) => !prev)}
+                className={`px-3 py-1.5 rounded-xl border font-bold transition-colors ${
+                  manualEntryShowSplits
+                    ? 'bg-slate-800 border-slate-600 text-white'
+                    : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {manualEntryShowSplits
+                  ? pickLang(lang, 'Skrýt mezičasy', 'Hide splits', 'Zwischenzeiten ausblenden')
+                  : pickLang(lang, '+ Mezičasy', '+ Splits', '+ Zwischenzeiten')}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setManualEntryFalseStart((prev) => !prev)}
+              className={`px-3 py-1.5 rounded-xl border font-bold transition-colors ${
+                manualEntryFalseStart
+                  ? 'bg-red-600/25 border-red-500 text-red-300'
+                  : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {pickLang(lang, 'Ulitý start', 'False start', 'Fehlstart')}
+            </button>
+          </div>
+
+          {manualEntryShowSplits && (hasSplit1Gate || hasSplit2Gate) && (
+            <div className={`grid gap-2 max-w-sm mx-auto ${hasSplit2Gate ? 'grid-cols-2' : 'grid-cols-1'}`}>
+              {hasSplit1Gate && (
+                <div>
+                  <label className="text-[10px] font-bold text-slate-400 block mb-1">
+                    {pickLang(lang, 'Mezičas 5m (s)', '5m split (s)', '5m Zwischenzeit (s)')}
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={manualEntrySplit1}
+                    onChange={(e) => setManualEntrySplit1(e.target.value)}
+                    placeholder="2.05"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 focus:border-red-500 font-mono text-sm font-bold text-white outline-none"
+                  />
+                </div>
+              )}
+              {hasSplit2Gate && (
+                <div>
+                  <label className="text-[10px] font-bold text-slate-400 block mb-1">
+                    {pickLang(lang, 'Úsek 5–10m (s)', '5–10m split (s)', '5–10m Abschnitt (s)')}
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={manualEntrySplit2}
+                    onChange={(e) => setManualEntrySplit2(e.target.value)}
+                    placeholder="2.18"
+                    className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 focus:border-red-500 font-mono text-sm font-bold text-white outline-none"
+                  />
+                </div>
+              )}
             </div>
           )}
 
-          {/* Helper Banner OUTSIDE the video frame (controlled via Settings showTimerHints) */}
-          {!isCameraExpanded && showTimerHints && (
-            <div className="flex flex-col gap-1.5 p-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300">
-              <div className="flex flex-col sm:flex-row items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Target className="w-4 h-4 text-emerald-500 shrink-0" />
-                  <span>
-                    {isAiCameraMode
-                      ? `${
-                          isFlyingHandStart
-                            ? pickLang(lang, '🔵 Start úseku – Ruka', '🔵 Segment Start – Hand', '🔵 Abschnitt-Start – Hand')
-                            : pickLang(lang, '🟢 Start', '🟢 Start', '🟢 Start')
-                        } (${startZoneY}%) → ${
-                          hasSplit2Gate
-                            ? `5m (${split1ZoneY}%) → 10m (${split2ZoneY}%) → `
-                            : hasSplit1Gate
-                            ? `🔵 5m (${split1ZoneY}%) → `
-                            : ''
-                        }${pickLang(lang, '🔴 Cíl', '🔴 Finish', '🔴 Ziel')} (${finishZoneY}%) · ${pickLang(
-                          lang,
-                          'Podržením Spodní/Horní linie ji upravíte',
-                          'Long-press Bottom/Top line to adjust',
-                          'Untere/Obere Linie gedrückt halten zum Anpassen'
-                        )}${ifscStartWithCamera && !isFlyingHandStart ? pickLang(lang, ' · IFSC ZAP', ' · IFSC ON', ' · IFSC AN') : ''}`
-                      : pickLang(
-                          lang,
-                          'Kamera nahrává video výlezu. Klepnutím na displej spustíte nebo zastavíte časomíru.',
-                          'Camera records the climb. Tap screen to start or stop timer.',
-                          'Kamera nimmt den Lauf auf. Zum Starten/Stoppen Display antippen.'
-                        )}
-                  </span>
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
-                  {isAiCameraMode ? (
-                    <span className="text-emerald-600 dark:text-emerald-400 font-bold">
-                      {poseEngineState === 'mediapipe'
-                        ? pickLang(lang, '● AI Kostra (MediaPipe: Noha / Tělo / Ruka)', '● AI Skeleton (MediaPipe: Foot / Body / Hand)', '● KI-Skelett (MediaPipe: Fuß / Körper / Hand)')
-                        : poseEngineState === 'loading'
-                        ? pickLang(lang, '● Načítám AI rozpoznávání postavy...', '● Loading AI pose detection...', '● Lade KI-Pose-Erkennung...')
-                        : pickLang(lang, '● Záložní detekce pohybu', '● Fallback motion tracking', '● Fallback-Bewegungserkennung')}
-                    </span>
-                  ) : (
-                    <span>{pickLang(lang, 'Pouze videozáznam bez AI detekce', 'Video recording only (no AI tracking)', 'Nur Videoaufnahme ohne KI-Tracking')}</span>
-                  )}
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-3 gap-y-1 pt-1 border-t border-slate-100 dark:border-slate-800 text-[10px] text-slate-500 dark:text-slate-400 font-semibold">
-                <span>{pickLang(lang, 'Gesta jen v režimu Celý displej:', 'Fullscreen gestures only:', 'Gesten nur im Vollbild:')}</span>
-                <span>{pickLang(lang, '← Doleva: Uložit', '← Left: Save', '← Links: Speichern')}</span>
-                <span>{pickLang(lang, '2× → Dvěma prsty doprava: Smazat', '2× → Two fingers right: Delete', '2× → Zwei Finger rechts: Löschen')}</span>
-                <span>{pickLang(lang, '↑ Nahoru: Restart', '↑ Up: Restart', '↑ Hoch: Neustart')}</span>
-                <span>{pickLang(lang, '↓ Dolů: Zpět', '↓ Down: Back', '↓ Runter: Zurück')}</span>
-              </div>
-            </div>
-          )}
-        </div>
+          <div className="max-w-sm mx-auto">
+            <input
+              type="text"
+              value={manualEntryNote}
+              onChange={(e) => setManualEntryNote(e.target.value)}
+              placeholder={pickLang(lang, 'Poznámka / závody (volitelné)...', 'Note / event (optional)...', 'Notiz / Wettkampf (optional)...')}
+              className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-800 focus:border-slate-600 text-xs text-slate-200 placeholder:text-slate-500 outline-none"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={!manualEntryTime.trim()}
+            className="w-full max-w-sm mx-auto min-h-[52px] px-6 py-3 bg-red-600 hover:bg-red-500 disabled:opacity-45 text-white font-black text-base rounded-2xl shadow-lg shadow-red-600/25 transition-all flex items-center justify-center gap-2"
+          >
+            <Check className="w-5 h-5" />
+            <span>{pickLang(lang, 'Uložit čas', 'Save time', 'Zeit speichern')}</span>
+          </button>
+        </form>
       ) : (
         /* SLEEK DIGITAL CHRONO CARD WITH TAP-TO-START */
         <div
@@ -7370,77 +8175,71 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
         </div>
       )}
 
-      {/* Split Gates Bar */}
-      <div
-        className={`grid gap-2 max-w-md mx-auto text-left ${
-          hasSplit2Gate ? 'grid-cols-3' : hasSplit1Gate ? 'grid-cols-2' : 'grid-cols-1 max-w-xs'
-        }`}
-      >
-        {hasSplit1Gate && (
-          <button
-            onClick={() => recordSplit(1)}
-            disabled={!isRunning || split1Time !== null}
-            className={`min-h-[50px] p-2.5 rounded-2xl border transition-all flex flex-col justify-center ${
-              split1Time
-                ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-300'
-                : isRunning
-                ? 'bg-slate-900 border-slate-700 active:scale-95 text-slate-200'
-                : 'bg-slate-900/40 border-slate-800 text-slate-600'
-            }`}
-          >
-            <span className="text-[10px] font-bold text-slate-400">
-              {hasSplit2Gate
-                ? pickLang(lang, '1. MEZIČAS (5m)', '1st SPLIT (5m)', '1. ZWISCHENZEIT (5m)')
-                : pickLang(lang, 'MEZIČAS (5m)', 'SPLIT (5m)', 'ZWISCHENZEIT (5m)')}
-            </span>
-            <span className="text-base font-mono font-bold tabular-nums">
-              {split1Time ? `${split1Time.toFixed(2)}s` : isRunning ? pickLang(lang, 'Zapsat', 'Record', 'Erfassen') : '—'}
-            </span>
-          </button>
-        )}
-
-        {hasSplit2Gate && (
-          <button
-            onClick={() => recordSplit(2)}
-            disabled={!isRunning || split2Time !== null}
-            className={`min-h-[50px] p-2.5 rounded-2xl border transition-all flex flex-col justify-center ${
-              split2Time
-                ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-300'
-                : isRunning && split1Time
-                ? 'bg-slate-900 border-slate-700 active:scale-95 text-slate-200'
-                : 'bg-slate-900/40 border-slate-800 text-slate-600'
-            }`}
-          >
-            <span className="text-[10px] font-bold text-slate-400">
-              {pickLang(lang, '2. MEZIČAS (10m)', '2nd SPLIT (10m)', '2. ZWISCHENZEIT (10m)')}
-            </span>
-            <span className="text-base font-mono font-bold tabular-nums">
-              {split2Time ? `${split2Time.toFixed(2)}s` : isRunning ? pickLang(lang, 'Zapsat', 'Record', 'Erfassen') : '—'}
-            </span>
-          </button>
-        )}
-
-        <button
-          onClick={isRunning ? stopTimer : undefined}
-          disabled={!isRunning}
-          className={`min-h-[50px] p-2.5 rounded-2xl border transition-all flex flex-col justify-center ${
-            isRunning
-              ? 'bg-red-600/40 border-red-500 text-white animate-pulse'
-              : 'bg-slate-900/40 border-slate-800 text-slate-600'
+      {/* Split Gates Bar — shown ONLY during live non-AI manual runs so idle/AI screen needs zero scrolling */}
+      {isRunning && !isAiCameraMode && (
+        <div
+          className={`grid gap-2 max-w-md mx-auto text-left ${
+            hasSplit2Gate ? 'grid-cols-3' : hasSplit1Gate ? 'grid-cols-2' : 'grid-cols-1 max-w-xs'
           }`}
         >
-          <span className="text-[10px] font-bold text-slate-400">
-            {isSegmentTraining
-              ? `${pickLang(lang, 'DOHMAT', 'FINISH', 'ZIEL')} (${activeSegment.label})`
-              : `${pickLang(lang, 'DOHMAT', 'FINISH', 'ZIEL')} (${routeDef.heightMeters.toFixed(0)}m)`}
-          </span>
-          <span className="text-base font-mono font-bold">
-            {isRunning ? 'STOP!' : '—'}
-          </span>
-        </button>
-      </div>
+          {hasSplit1Gate && (
+            <button
+              onClick={() => recordSplit(1)}
+              disabled={!isRunning || split1Time !== null}
+              className={`min-h-[50px] p-2.5 rounded-2xl border transition-all flex flex-col justify-center ${
+                split1Time
+                  ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-300'
+                  : 'bg-slate-900 border-slate-700 active:scale-95 text-slate-200'
+              }`}
+            >
+              <span className="text-[10px] font-bold text-slate-400">
+                {hasSplit2Gate
+                  ? pickLang(lang, '1. MEZIČAS (5m)', '1st SPLIT (5m)', '1. ZWISCHENZEIT (5m)')
+                  : pickLang(lang, 'MEZIČAS (5m)', 'SPLIT (5m)', 'ZWISCHENZEIT (5m)')}
+              </span>
+              <span className="text-base font-mono font-bold tabular-nums">
+                {split1Time ? `${split1Time.toFixed(2)}s` : pickLang(lang, 'Zapsat', 'Record', 'Erfassen')}
+              </span>
+            </button>
+          )}
 
-      {/* Primary Action Buttons */}
+          {hasSplit2Gate && (
+            <button
+              onClick={() => recordSplit(2)}
+              disabled={!isRunning || split2Time !== null}
+              className={`min-h-[50px] p-2.5 rounded-2xl border transition-all flex flex-col justify-center ${
+                split2Time
+                  ? 'bg-emerald-950/60 border-emerald-500/70 text-emerald-300'
+                  : split1Time
+                  ? 'bg-slate-900 border-slate-700 active:scale-95 text-slate-200'
+                  : 'bg-slate-900/40 border-slate-800 text-slate-600'
+              }`}
+            >
+              <span className="text-[10px] font-bold text-slate-400">
+                {pickLang(lang, '2. MEZIČAS (10m)', '2nd SPLIT (10m)', '2. ZWISCHENZEIT (10m)')}
+              </span>
+              <span className="text-base font-mono font-bold tabular-nums">
+                {split2Time ? `${split2Time.toFixed(2)}s` : pickLang(lang, 'Zapsat', 'Record', 'Erfassen')}
+              </span>
+            </button>
+          )}
+
+          <button
+            onClick={stopTimer}
+            className="min-h-[50px] p-2.5 rounded-2xl border transition-all flex flex-col justify-center bg-red-600/40 border-red-500 text-white animate-pulse"
+          >
+            <span className="text-[10px] font-bold text-slate-300">
+              {isSegmentTraining
+                ? `${pickLang(lang, 'DOHMAT', 'FINISH', 'ZIEL')} (${activeSegment.label})`
+                : `${pickLang(lang, 'DOHMAT', 'FINISH', 'ZIEL')} (${routeDef.heightMeters.toFixed(0)}m)`}
+            </span>
+            <span className="text-base font-mono font-bold">STOP!</span>
+          </button>
+        </div>
+      )}
+
+      {/* Primary Action Buttons (hidden in manual time entry mode since it has its own Save button) */}
+      {(startMode !== 'manual_entry' || cameraActive) && (
       <div className="flex items-center justify-center gap-2 pt-1">
         {!isRunning ? (
           startMode === 'camera_motion' || startMode === 'sound_trigger' ? (
@@ -7507,11 +8306,13 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
           <RotateCcw className="w-5 h-5" />
         </button>
       </div>
+      )}
 
-      {/* Completed Run Result Card with Recorded Video Playback */}
+      {/* Completed Run Result Card (swipe sideways or tap X to tuck away without deleting from logbook) */}
       {finishedRun && (
-        <div className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl space-y-3.5 animate-in fade-in">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        <SwipeDismissible onDismiss={() => setFinishedRun(null)}>
+          <div className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl space-y-3.5 animate-in fade-in">
+            <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <CheckCircle2 className="w-5 h-5 text-emerald-500" />
               <span className="text-xl sm:text-2xl font-mono font-black text-slate-950 dark:text-white">
@@ -7573,8 +8374,21 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
               ) : (
                 <>
                   <button
+                    type="button"
+                    onClick={handleReadyNextAttempt}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white text-xs font-bold transition-all flex items-center gap-1"
+                    title={pickLang(lang, 'Připravit časomíru pro další pokus / lezce', 'Ready timer for next attempt / climber', 'Bereit für nächsten Versuch / Kletterer')}
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>
+                      {autoAdvanceClimber && climberProfiles.length > 1
+                        ? pickLang(lang, 'Další lezec', 'Next climber', 'Nächster')
+                        : pickLang(lang, 'Další pokus', 'Next run', 'Nächster Lauf')}
+                    </span>
+                  </button>
+                  <button
                     onClick={() => setShowDeleteRunConfirm(true)}
-                    className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:text-red-600 hover:border-red-300 dark:hover:border-red-800 text-xs font-bold transition-all flex items-center gap-1"
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:text-red-600 hover:border-red-300 dark:hover:border-red-800 text-xs font-bold transition-all flex items-center gap-1"
                     title={pickLang(lang, 'Smazat tento naměřený pokus', 'Delete this recorded run', 'Diesen Lauf löschen')}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -7582,10 +8396,19 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   </button>
                   <button
                     onClick={() => onOpenAnalysis(finishedRun)}
-                    className="px-3.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm"
+                    className="min-h-[38px] px-3.5 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-sm"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
                     <span>{pickLang(lang, 'Rozbor', 'Analysis', 'Analyse')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFinishedRun(null)}
+                    aria-label={pickLang(lang, 'Skrýt výsledek', 'Close result', 'Ergebnis schließen')}
+                    title={pickLang(lang, 'Zavřít kartu (zůstává v Deníku · nebo potáhněte do strany)', 'Close card (stays in Logbook · or swipe sideways)', 'Karte schließen (bleibt im Logbuch)')}
+                    className="min-h-[38px] w-9 rounded-xl border border-slate-200 dark:border-slate-800 text-slate-400 hover:text-slate-700 dark:hover:text-white flex items-center justify-center transition-colors"
+                  >
+                    <X className="w-4 h-4" />
                   </button>
                 </>
               )}
@@ -7673,23 +8496,27 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
             </div>
           )}
 
-          {/* Integrated Recorded Video Player */}
+          {/* Integrated Recorded Video Controls & Collapsible Player (collapsed by default to avoid mobile scroll) */}
           {finishedRun.videoUrl && (
             <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
-                <span className="text-slate-900 dark:text-white flex items-center gap-1.5">
-                  <Video className="w-4 h-4 text-red-600" />
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-xs font-bold">
+                <button
+                  type="button"
+                  onClick={() => setShowRunVideo((prev) => !prev)}
+                  className={`px-2.5 py-1.5 rounded-xl flex items-center gap-1.5 text-[11px] font-bold transition-colors ${
+                    showRunVideo
+                      ? 'bg-red-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <Video className="w-3.5 h-3.5" />
                   <span>
-                    {videoTrimMarginSec > 0
-                      ? pickLang(
-                          lang,
-                          `Videozáznam (-${videoTrimMarginSec}s před startem / +${videoTrimMarginSec}s po cíli)`,
-                          `Video clip (-${videoTrimMarginSec}s pre-start / +${videoTrimMarginSec}s post-finish)`,
-                          `Videoclip (-${videoTrimMarginSec}s vor Start / +${videoTrimMarginSec}s nach Ziel)`
-                        )
-                      : pickLang(lang, 'Videozáznam', 'Video clip', 'Videoclip')}
+                    {showRunVideo
+                      ? pickLang(lang, 'Skrýt video', 'Hide video', 'Video ausblenden')
+                      : pickLang(lang, 'Přehrát video', 'Play video', 'Video abspielen')}
                   </span>
-                </span>
+                  <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showRunVideo ? 'rotate-180' : ''}`} />
+                </button>
 
                 {showDeleteVideoConfirm ? (
                   <div className="flex items-center gap-1.5 p-1 bg-red-50 dark:bg-red-950/60 rounded-xl border border-red-200 dark:border-red-900">
@@ -7716,31 +8543,30 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     <button
                       type="button"
                       onClick={() => enqueueRunSaveAndReadyNext('download')}
-                      className="px-2.5 py-1 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white transition-colors flex items-center gap-1 text-[11px] font-bold"
+                      className="px-2.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white transition-colors flex items-center gap-1 text-[11px] font-bold"
                       title={pickLang(lang, 'Uložit video na pozadí do zařízení a uvolnit časomíru pro dalšího lezce', 'Save video to device in background and ready timer for next climber', 'Video im Hintergrund aufs Gerät speichern & Timer freigeben')}
                     >
                       <Download className="w-3.5 h-3.5" />
-                      <span>💾 {pickLang(lang, 'Do zařízení', 'Save to device', 'Auf Gerät')}</span>
+                      <span>{pickLang(lang, 'Uložit', 'Save', 'Speichern')}</span>
                     </button>
 
                     <button
                       type="button"
                       onClick={() => enqueueRunSaveAndReadyNext('share')}
-                      className="px-2.5 py-1 rounded-xl bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors flex items-center gap-1 text-[11px] font-bold"
+                      className="px-2.5 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 text-blue-600 dark:text-blue-400 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors flex items-center gap-1 text-[11px] font-bold"
                       title={pickLang(lang, 'Připravit na pozadí a sdílet na Google Disk či OneDrive', 'Prepare in background and share to Google Drive or OneDrive', 'Im Hintergrund vorbereiten & auf Drive / OneDrive teilen')}
                     >
                       <Cloud className="w-3.5 h-3.5" />
-                      <span>☁️ Drive / OneDrive</span>
+                      <span>Disk</span>
                     </button>
 
                     <button
                       type="button"
                       onClick={() => setShowDeleteVideoConfirm(true)}
-                      className="px-2 py-1 rounded-xl bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors flex items-center gap-1 text-[11px] font-bold"
+                      className="px-2 py-1.5 rounded-xl bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors flex items-center gap-1 text-[11px] font-bold"
                       title={pickLang(lang, 'Smazat nahrané video', 'Delete recorded video', 'Aufgenommenes Video löschen')}
                     >
                       <Trash2 className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">{pickLang(lang, 'Smazat', 'Delete', 'Löschen')}</span>
                     </button>
                   </div>
                 )}
@@ -7751,6 +8577,9 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   {videoShareFeedback}
                 </div>
               )}
+
+              {showRunVideo && (
+                <div className="space-y-2.5 animate-in fade-in">
 
               <div className="relative aspect-video rounded-2xl overflow-hidden bg-black border border-slate-800">
                 <video
@@ -7952,11 +8781,29 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   })()}
               </div>
 
-              {/* Slow Motion Speed Controls */}
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-slate-500 font-medium">
-                  {pickLang(lang, 'Rychlost přehrávání:', 'Playback speed:', 'Wiedergabetempo:')}
-                </span>
+              {/* Slow Motion Speed & Frame-by-Frame Stepping Controls */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-1 p-0.5 bg-slate-100 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => handleStepVideoFrame(-1)}
+                    className="min-h-[36px] px-2.5 py-1 rounded-lg font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800 flex items-center gap-1 transition-colors"
+                    title={pickLang(lang, 'O 1 snímek zpět', 'Step 1 frame back', '1 Bild zurück')}
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                    <span>-1 {pickLang(lang, 'snímek', 'frame', 'Bild')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleStepVideoFrame(1)}
+                    className="min-h-[36px] px-2.5 py-1 rounded-lg font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-800 flex items-center gap-1 transition-colors"
+                    title={pickLang(lang, 'O 1 snímek vpřed', 'Step 1 frame forward', '1 Bild vor')}
+                  >
+                    <span>+1 {pickLang(lang, 'snímek', 'frame', 'Bild')}</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
                 <div className="flex items-center gap-1 p-0.5 bg-slate-100 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800">
                   {[
                     { spd: 0.25, label: '0.25x' },
@@ -7966,7 +8813,7 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                     <button
                       key={item.spd}
                       onClick={() => handlePlaybackSpeedChange(item.spd)}
-                      className={`px-2.5 py-1 rounded-lg font-bold transition-all ${
+                      className={`min-h-[36px] px-2.5 py-1 rounded-lg font-bold transition-all ${
                         videoPlaybackRate === item.spd
                           ? 'bg-red-600 text-white shadow-sm'
                           : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
@@ -8058,9 +8905,12 @@ export const SmartTimer: React.FC<SmartTimerProps> = ({
                   </div>
                 </div>
               )}
+                </div>
+              )}
             </div>
           )}
-        </div>
+          </div>
+        </SwipeDismissible>
       )}
     </div>
   );

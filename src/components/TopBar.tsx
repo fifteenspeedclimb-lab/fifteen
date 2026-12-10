@@ -64,7 +64,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             </span>
           </button>
 
-          <nav className="hidden lg:flex items-center gap-3 xl:gap-4 text-xs font-bold text-slate-300">
+          <nav className="hidden md:flex items-center gap-2 lg:gap-4 text-[11px] lg:text-xs font-bold text-slate-300">
             <button
               onClick={() => setActiveTab('timer')}
               className={`whitespace-nowrap shrink-0 transition-colors py-1 border-b-2 ${
@@ -108,7 +108,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           </nav>
         </div>
 
-        {/* Center Logo: Flex-centered on mobile/tablet (zero overlap with left/right), centered cleanly on wide desktop */}
+        {/* Center Logo: Flex-centered on mobile, compact on tablet, full on desktop */}
         <div className="flex-1 min-w-0 flex items-center justify-center px-1 lg:px-2 z-10">
           <button
             onClick={() => setActiveTab('timer')}

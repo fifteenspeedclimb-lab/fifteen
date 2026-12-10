@@ -43,6 +43,9 @@ export const AiAnalysisModal: React.FC<AiAnalysisModalProps> = ({
               previousBest: profile.personalBestByCategory?.[run.routeCategory] || profile.personalBest,
               gender: run.gender,
               routeCategory: run.routeCategory,
+              segmentId: run.segmentId,
+              segmentLabel: run.segmentLabel,
+              lang,
             }),
           });
           const json = await res.json();
@@ -59,7 +62,7 @@ export const AiAnalysisModal: React.FC<AiAnalysisModalProps> = ({
       };
       fetchAnalysis();
     }
-  }, [run, profile, onRunUpdated]);
+  }, [run, profile, onRunUpdated, lang]);
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">

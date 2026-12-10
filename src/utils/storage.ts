@@ -90,6 +90,29 @@ export function getStoredRuns(): SpeedRun[] {
   }
 }
 
+export function computeSplitsForTime(
+  totalSeconds: number,
+  category: RouteCategory,
+  segmentId: WallSegmentId = 'full'
+): { split1: number; split2: number; split3: number } {
+  if (segmentId !== 'full' && segmentId !== '0_10') {
+    return {
+      split1: parseFloat(totalSeconds.toFixed(2)),
+      split2: 0,
+      split3: 0,
+    };
+  }
+  if (category === 'youth_u15' || category === 'youth_u13' || segmentId === '0_10') {
+    const s1 = parseFloat((totalSeconds * 0.49).toFixed(2));
+    const s3 = parseFloat(Math.max(0.01, totalSeconds - s1).toFixed(2));
+    return { split1: s1, split2: 0, split3: s3 };
+  }
+  const s1 = parseFloat((totalSeconds * 0.31).toFixed(2));
+  const s2 = parseFloat((totalSeconds * 0.35).toFixed(2));
+  const s3 = parseFloat(Math.max(0.01, totalSeconds - s1 - s2).toFixed(2));
+  return { split1: s1, split2: s2, split3: s3 };
+}
+
 export function saveRun(run: SpeedRun): SpeedRun[] {
   const currentRuns = getStoredRuns();
   const profile = getUserProfile();
@@ -134,7 +157,7 @@ export function saveRun(run: SpeedRun): SpeedRun[] {
     });
     localStorage.setItem(STORAGE_KEY, JSON.stringify(serializableList));
     if (isPb && targetSegment === 'full') {
-      updateProfilePB(run.totalTime, run.routeCategory);
+      updateProfilePB(run.totalTime, run.routeCategory, climberId);
     }
   }
   return updatedList;
@@ -347,28 +370,39 @@ export function logoutUserProfile(): UserProfile {
   return updated;
 }
 
-function updateProfilePB(newPb: number, category: RouteCategory): void {
-  const profile = getUserProfile();
-  const byCat = { ...(profile.personalBestByCategory || {}) };
+function updateProfilePB(newPb: number, category: RouteCategory, targetClimberId?: string): void {
+  if (typeof window === 'undefined') return;
+  const profiles = getAllProfiles();
+  const activeId = localStorage.getItem(ACTIVE_PROFILE_ID_KEY);
+  const targetId = targetClimberId || activeId || profiles[0]?.id;
+  const target = profiles.find((p) => p.id === targetId);
+  if (!target) return;
+
+  const updatedProfile: UserProfile = { ...target };
+  const byCat = { ...(updatedProfile.personalBestByCategory || {}) };
   const prevCatPb = byCat[category] || 0;
   let changed = false;
 
   if (prevCatPb === 0 || newPb < prevCatPb) {
     byCat[category] = newPb;
-    profile.personalBestByCategory = byCat;
+    updatedProfile.personalBestByCategory = byCat;
     changed = true;
   }
 
-  if (category === 'adults_15m' && (profile.personalBest === 0 || newPb < profile.personalBest)) {
-    profile.personalBest = newPb;
+  if (category === 'adults_15m' && (updatedProfile.personalBest === 0 || newPb < updatedProfile.personalBest)) {
+    updatedProfile.personalBest = newPb;
     changed = true;
-  } else if (profile.personalBest === 0) {
-    profile.personalBest = newPb;
+  } else if (updatedProfile.personalBest === 0) {
+    updatedProfile.personalBest = newPb;
     changed = true;
   }
 
   if (changed) {
-    saveUserProfile(profile);
+    const nextProfiles = profiles.map((p) => (p.id === updatedProfile.id ? updatedProfile : p));
+    localStorage.setItem(PROFILES_LIST_KEY, JSON.stringify(nextProfiles));
+    if (updatedProfile.id === activeId) {
+      localStorage.setItem(PROFILE_KEY, JSON.stringify(updatedProfile));
+    }
   }
 }
 
@@ -393,6 +427,8 @@ export interface AppSettings {
   maxCameraFov: boolean;
   defaultFacingMode: 'environment' | 'user';
   showTimerHints: boolean;
+  showPoseTelemetry: boolean;
+  autoAdvanceClimber: boolean;
 }
 
 const APP_SETTINGS_KEY = 'fifteen_app_settings_v1';
@@ -412,7 +448,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   cameraFit: 'contain',
   maxCameraFov: true,
   defaultFacingMode: 'environment',
-  showTimerHints: true,
+  showTimerHints: false,
+  showPoseTelemetry: false,
+  autoAdvanceClimber: false,
 };
 
 export function getAppSettings(): AppSettings {
@@ -442,6 +480,8 @@ export function getAppSettings(): AppSettings {
           parsed.defaultStartMode === 'sound_trigger'
             ? parsed.defaultStartMode
             : 'manual',
+        showPoseTelemetry: parsed.showPoseTelemetry === true,
+        autoAdvanceClimber: parsed.autoAdvanceClimber === true,
       };
     }
     const legacyIfsc = localStorage.getItem('fifteen_ai_cam_ifsc_v1') === 'true';
@@ -588,6 +628,131 @@ export function saveWallSegmentConfig(config: WallSegmentConfig): void {
     localStorage.setItem(WALL_SEGMENT_KEY, JSON.stringify(config));
   } catch {
     // ignore
+  }
+}
+
+const BACKUP_EXTRA_KEYS = {
+  customLeaderboard: 'fifteen_custom_leaderboard_v1',
+  calibrations: 'fifteen_zone_calibrations_v3',
+  audioSettings: 'fifteen_audio_settings_v2',
+} as const;
+
+const safeParseJson = (key: string): unknown => {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+};
+
+export function exportFullBackupJson(): string {
+  const payload = {
+    app: 'FifteenSpeedClimbing',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    data: {
+      runs: getStoredRuns(),
+      profiles: getAllProfiles(),
+      activeProfileId: localStorage.getItem(ACTIVE_PROFILE_ID_KEY) || getUserProfile().id,
+      appSettings: getAppSettings(),
+      soloConfig: getSoloConfig(),
+      wallSegment: getWallSegmentConfig(),
+      customLeaderboard: safeParseJson(BACKUP_EXTRA_KEYS.customLeaderboard),
+      calibrations: safeParseJson(BACKUP_EXTRA_KEYS.calibrations),
+      audioSettings: safeParseJson(BACKUP_EXTRA_KEYS.audioSettings),
+    },
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export function importFullBackupJson(rawJson: string): {
+  ok: boolean;
+  importedRuns: number;
+  importedProfiles: number;
+} {
+  try {
+    const parsed = JSON.parse(rawJson);
+    const data = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+    if (!data || typeof data !== 'object') {
+      return { ok: false, importedRuns: 0, importedProfiles: 0 };
+    }
+
+    const hasRecognizedField =
+      Array.isArray(data.runs) ||
+      Array.isArray(data.profiles) ||
+      (data.appSettings && typeof data.appSettings === 'object');
+    if (!hasRecognizedField) {
+      return { ok: false, importedRuns: 0, importedProfiles: 0 };
+    }
+
+    let importedRuns = 0;
+    let importedProfiles = 0;
+
+    if (Array.isArray(data.runs)) {
+      const sanitizedRuns = data.runs
+        .filter((r: unknown): r is SpeedRun => Boolean(r && typeof r === 'object' && 'id' in r && 'totalTime' in r))
+        .map((r: SpeedRun) => ({
+          ...r,
+          videoUrl: undefined,
+        }));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitizedRuns));
+      importedRuns = sanitizedRuns.length;
+    }
+
+    if (Array.isArray(data.profiles) && data.profiles.length > 0) {
+      const validProfiles = data.profiles.filter(
+        (p: unknown): p is UserProfile => Boolean(p && typeof p === 'object' && 'id' in p && 'name' in p)
+      );
+      if (validProfiles.length > 0) {
+        localStorage.setItem(PROFILES_LIST_KEY, JSON.stringify(validProfiles));
+        const desiredActiveId =
+          typeof data.activeProfileId === 'string' && validProfiles.some((p: UserProfile) => p.id === data.activeProfileId)
+            ? data.activeProfileId
+            : validProfiles[0].id;
+        localStorage.setItem(ACTIVE_PROFILE_ID_KEY, desiredActiveId);
+        const activeProf = validProfiles.find((p: UserProfile) => p.id === desiredActiveId) || validProfiles[0];
+        localStorage.setItem(PROFILE_KEY, JSON.stringify(activeProf));
+        importedProfiles = validProfiles.length;
+      }
+    }
+
+    if (data.appSettings && typeof data.appSettings === 'object') {
+      saveAppSettings({
+        ...DEFAULT_APP_SETTINGS,
+        ...data.appSettings,
+      });
+    }
+
+    if (data.soloConfig && typeof data.soloConfig === 'object') {
+      saveSoloConfig({
+        ...DEFAULT_SOLO_CONFIG,
+        ...data.soloConfig,
+      });
+    }
+
+    if (data.wallSegment && typeof data.wallSegment === 'object') {
+      saveWallSegmentConfig({
+        ...DEFAULT_WALL_SEGMENT_CONFIG,
+        ...data.wallSegment,
+      });
+    }
+
+    if (Array.isArray(data.customLeaderboard)) {
+      localStorage.setItem(BACKUP_EXTRA_KEYS.customLeaderboard, JSON.stringify(data.customLeaderboard));
+    }
+
+    if (data.calibrations && typeof data.calibrations === 'object') {
+      localStorage.setItem(BACKUP_EXTRA_KEYS.calibrations, JSON.stringify(data.calibrations));
+    }
+
+    if (data.audioSettings && typeof data.audioSettings === 'object') {
+      localStorage.setItem(BACKUP_EXTRA_KEYS.audioSettings, JSON.stringify(data.audioSettings));
+    }
+
+    return { ok: true, importedRuns, importedProfiles };
+  } catch {
+    return { ok: false, importedRuns: 0, importedProfiles: 0 };
   }
 }
 

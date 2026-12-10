@@ -1,16 +1,46 @@
-import React, { useState, useEffect } from 'react';
-import { Download, Trash2, Trophy, Sparkles, Video, Play, X, Share2 } from 'lucide-react';
-import { RouteCategory, SpeedRun } from '../types/climbing';
-import { deleteRun, removeRunVideo, clearAllRuns, clearDemoRuns, isFullClimbRun } from '../utils/storage';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
-  getVideoFromVault,
+  Trash2,
+  Trophy,
+  Sparkles,
+  Play,
+  Calendar as CalendarIcon,
+  List,
+  ChevronLeft,
+  ChevronRight,
+  Flame,
+  TrendingUp,
+  Plus,
+  X,
+} from 'lucide-react';
+import { RouteCategory, SpeedRun } from '../types/climbing';
+import {
+  deleteRun,
+  removeRunVideo,
+  clearAllRuns,
+  isFullClimbRun,
+} from '../utils/storage';
+import {
   deleteVideoFromVault,
   clearVideoVault,
-  markVideoDownloadedInVault,
   getVaultRunIds,
-  StoredPhoneVideo,
 } from '../utils/videoVault';
+import { VideoCoachModal } from './VideoCoachModal';
 import { Language, TRANSLATIONS, pickLang } from '../utils/i18n';
+import { CalendarEventComposer, getLocalTodayKey } from './CalendarEventComposer';
+
+const MONTH_NAMES_CS = [
+  'Leden', 'Únor', 'Březen', 'Duben', 'Květen', 'Červen',
+  'Červenec', 'Srpen', 'Září', 'Říjen', 'Listopad', 'Prosinec',
+];
+const MONTH_NAMES_EN = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
+const MONTH_NAMES_DE = [
+  'Januar', 'Februar', 'März', 'April', 'Mai', 'Juni',
+  'Juli', 'August', 'September', 'Oktober', 'November', 'Dezember',
+];
 
 interface LogbookModalProps {
   runs: SpeedRun[];
@@ -36,30 +66,41 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
   currentCategory = 'adults_15m',
 }) => {
   const t = TRANSLATIONS[lang];
+  const [logbookTab, setLogbookTab] = useState<'list' | 'calendar'>('list');
   const [categoryFilter, setCategoryFilter] = useState<'all' | RouteCategory>(currentCategory);
   const [segmentFilter, setSegmentFilter] = useState<'all' | 'full' | 'segments'>('all');
-  const [filterBeta, setFilterBeta] = useState<string>('all');
   const [activeVideoRun, setActiveVideoRun] = useState<SpeedRun | null>(null);
-  const [vaultVideo, setVaultVideo] = useState<StoredPhoneVideo | null>(null);
-  const [vaultObjectUrl, setVaultObjectUrl] = useState<string | null>(null);
   const [vaultRunIds, setVaultRunIds] = useState<Set<string>>(new Set());
   const [deletingRunId, setDeletingRunId] = useState<string | null>(null);
-  const [confirmDeleteVideoId, setConfirmDeleteVideoId] = useState<string | null>(null);
   const [showConfirmClearAll, setShowConfirmClearAll] = useState<boolean>(false);
+
+  const initialCalDate = useMemo(() => {
+    const first = runs[0]?.date ? new Date(runs[0].date) : new Date();
+    return !isNaN(first.getTime())
+      ? { year: first.getFullYear(), month: first.getMonth() }
+      : { year: new Date().getFullYear(), month: new Date().getMonth() };
+  }, [runs]);
+  const [calendarYear, setCalendarYear] = useState<number>(initialCalDate.year);
+  const [calendarMonth, setCalendarMonth] = useState<number>(initialCalDate.month);
+  const [selectedCalendarDate, setSelectedCalendarDate] = useState<string | null>(null);
+
+  // Outlook-style calendar event + batch multi-attempt composer state
+  const [showCalendarEventForm, setShowCalendarEventForm] = useState<boolean>(false);
+  const [eventDraftDate, setEventDraftDate] = useState<string>(() => getLocalTodayKey());
+  const [calendarSaveBanner, setCalendarSaveBanner] = useState<string | null>(null);
 
   const categoryFilteredRuns = runs.filter((r) =>
     categoryFilter === 'all' ? true : r.routeCategory === categoryFilter
   );
 
   const filteredRuns = categoryFilteredRuns.filter((r) => {
-    const betaOk = filterBeta === 'all' ? true : r.betaUsed === filterBeta;
     const segOk =
       segmentFilter === 'all'
         ? true
         : segmentFilter === 'full'
         ? isFullClimbRun(r)
         : !isFullClimbRun(r);
-    return betaOk && segOk;
+    return segOk;
   });
 
   const validCategoryRuns = categoryFilteredRuns.filter(
@@ -71,94 +112,69 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
     void getVaultRunIds().then((ids) => setVaultRunIds(ids));
   }, [runs]);
 
-  useEffect(() => {
-    let cancelled = false;
-    let createdUrl: string | null = null;
-    if (!activeVideoRun) {
-      setVaultVideo(null);
-      setVaultObjectUrl(null);
-      return;
-    }
-    void getVideoFromVault(activeVideoRun.id).then((entry) => {
-      if (cancelled) return;
-      setVaultVideo(entry);
-      if (entry?.blob) {
-        createdUrl = URL.createObjectURL(entry.blob);
-        setVaultObjectUrl(createdUrl);
-      } else {
-        setVaultObjectUrl(null);
-      }
+  const calendarData = useMemo(() => {
+    const totalDays = new Date(calendarYear, calendarMonth + 1, 0).getDate();
+    const firstDayIdx = new Date(calendarYear, calendarMonth, 1).getDay();
+    const offsetDays = (firstDayIdx + 6) % 7;
+
+    const runsByDate: Record<string, SpeedRun[]> = {};
+    categoryFilteredRuns.forEach((r) => {
+      const key = r.date.split('T')[0];
+      if (!runsByDate[key]) runsByDate[key] = [];
+      runsByDate[key].push(r);
     });
-    return () => {
-      cancelled = true;
-      if (createdUrl) {
-        setTimeout(() => URL.revokeObjectURL(createdUrl!), 5000);
-      }
-    };
-  }, [activeVideoRun]);
 
-  const handleDownloadFromLogbook = async () => {
-    if (!activeVideoRun) return;
-    if (vaultVideo?.blob) {
-      const url = URL.createObjectURL(vaultVideo.blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = vaultVideo.filename;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => {
-        if (a.parentNode) a.parentNode.removeChild(a);
-      }, 1500);
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
-      void markVideoDownloadedInVault(activeVideoRun.id);
-      return;
-    }
-    if (activeVideoRun.videoUrl) {
-      const a = document.createElement('a');
-      a.href = activeVideoRun.videoUrl;
-      a.download = `fifteen_run_${activeVideoRun.totalTime.toFixed(3)}s.webm`;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => {
-        if (a.parentNode) a.parentNode.removeChild(a);
-      }, 1500);
-    }
-  };
+    const monthStr = String(calendarMonth + 1).padStart(2, '0');
+    const validFull = categoryFilteredRuns.filter((r) => !r.isFalseStart && isFullClimbRun(r));
+    const allTimeBest = validFull.length > 0 ? Math.min(...validFull.map((r) => r.totalTime)) : null;
 
-  const handleShareFromLogbook = async () => {
-    if (!activeVideoRun) return;
-    let blob = vaultVideo?.blob;
-    let filename = vaultVideo?.filename || `fifteen_run_${activeVideoRun.totalTime.toFixed(3)}s.webm`;
-    let mimeType = vaultVideo?.mimeType || 'video/webm';
-    if (!blob && activeVideoRun.videoUrl) {
-      try {
-        const resp = await fetch(activeVideoRun.videoUrl);
-        blob = await resp.blob();
-        mimeType = blob.type || mimeType;
-        const ext = mimeType.includes('mp4') ? 'mp4' : 'webm';
-        filename = `fifteen_run_${activeVideoRun.totalTime.toFixed(3)}s.${ext}`;
-      } catch {
-        return;
+    let activeDaysCount = 0;
+    let totalRunsThisMonth = 0;
+    const days = [];
+
+    for (let day = 1; day <= totalDays; day++) {
+      const dateKey = `${calendarYear}-${monthStr}-${String(day).padStart(2, '0')}`;
+      const dayRuns = runsByDate[dateKey] || [];
+      const validDayRuns = dayRuns.filter((r) => !r.isFalseStart && isFullClimbRun(r));
+      const dayBest = validDayRuns.length > 0 ? Math.min(...validDayRuns.map((r) => r.totalTime)) : null;
+      const isPB = Boolean(dayBest && allTimeBest && Math.abs(dayBest - allTimeBest) < 0.001);
+      if (dayRuns.length > 0) {
+        activeDaysCount++;
+        totalRunsThisMonth += dayRuns.length;
       }
+      days.push({
+        day,
+        dateKey,
+        runs: dayRuns.length,
+        best: dayBest ? `${dayBest.toFixed(2)}s` : null,
+        isPB,
+      });
     }
-    if (!blob) return;
-    const file = new File([blob], filename, { type: mimeType });
-    if (typeof navigator !== 'undefined' && navigator.canShare && navigator.canShare({ files: [file] })) {
-      try {
-        await navigator.share({
-          files: [file],
-          title: `Fifteen Speed Climbing - ${activeVideoRun.totalTime.toFixed(3)}s`,
-        });
-        void markVideoDownloadedInVault(activeVideoRun.id);
-        return;
-      } catch {
-        // cancelled
-      }
-    }
-    void handleDownloadFromLogbook();
-  };
+    return { offsetDays, days, activeDaysCount, totalRunsThisMonth };
+  }, [calendarYear, calendarMonth, categoryFilteredRuns]);
+
+  const selectedDateRuns = useMemo(() => {
+    if (!selectedCalendarDate) return [];
+    return categoryFilteredRuns.filter((r) => r.date.startsWith(selectedCalendarDate));
+  }, [selectedCalendarDate, categoryFilteredRuns]);
+
+  const reactionRuns = categoryFilteredRuns.filter((r) => r.reactionTime > 0.05);
+  const avgReaction =
+    reactionRuns.length > 0
+      ? (reactionRuns.reduce((sum, r) => sum + r.reactionTime, 0) / reactionRuns.length).toFixed(3) + 's'
+      : '—';
+  const falseStartCount = categoryFilteredRuns.filter((r) => r.isFalseStart).length;
+  const consistencyPct =
+    categoryFilteredRuns.length > 0
+      ? (((categoryFilteredRuns.length - falseStartCount) / categoryFilteredRuns.length) * 100).toFixed(1) + '%'
+      : '100.0%';
+
+  const monthLabel =
+    lang === 'cs'
+      ? `${MONTH_NAMES_CS[calendarMonth]} ${calendarYear}`
+      : lang === 'de'
+      ? `${MONTH_NAMES_DE[calendarMonth]} ${calendarYear}`
+      : `${MONTH_NAMES_EN[calendarMonth]} ${calendarYear}`;
 
   const confirmDeleteRun = (id: string) => {
     const updated = deleteRun(id);
@@ -177,19 +193,28 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
     setShowConfirmClearAll(false);
   };
 
-  const handleClearDemoOnly = () => {
-    const withoutDemo = clearDemoRuns();
-    onRunsChanged(withoutDemo);
-  };
-
   const confirmDeleteVideo = (id: string) => {
     const updated = removeRunVideo(id);
     void deleteVideoFromVault(id);
     onRunsChanged(updated);
-    setConfirmDeleteVideoId(null);
     if (activeVideoRun?.id === id) {
-      setActiveVideoRun((prev) => (prev ? { ...prev, videoUrl: undefined } : null));
+      setActiveVideoRun(null);
     }
+  };
+
+  const openCalendarEventForm = (dateKey?: string) => {
+    const targetDate = dateKey || selectedCalendarDate || getLocalTodayKey();
+    setEventDraftDate(targetDate);
+    setSelectedCalendarDate(targetDate);
+    const [yStr, mStr] = targetDate.split('-');
+    const y = Number(yStr);
+    const m = Number(mStr) - 1;
+    if (!isNaN(y) && !isNaN(m) && m >= 0 && m <= 11) {
+      setCalendarYear(y);
+      setCalendarMonth(m);
+    }
+    setCalendarSaveBanner(null);
+    setShowCalendarEventForm(true);
   };
 
   const exportJSON = () => {
@@ -269,6 +294,34 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
           </div>
         </div>
 
+        {/* Main Sub-Tab Switcher: List vs Calendar & Stats */}
+        <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 text-xs font-bold">
+          <button
+            type="button"
+            onClick={() => setLogbookTab('list')}
+            className={`min-h-[40px] rounded-xl flex items-center justify-center gap-1.5 transition-all ${
+              logbookTab === 'list'
+                ? 'bg-white dark:bg-slate-800 text-slate-950 dark:text-white shadow-sm'
+                : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <List className="w-4 h-4 text-red-600" />
+            <span>{pickLang(lang, 'Seznam pokusů & Videa', 'Attempts & Videos', 'Läufe & Videos')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setLogbookTab('calendar')}
+            className={`min-h-[40px] rounded-xl flex items-center justify-center gap-1.5 transition-all ${
+              logbookTab === 'calendar'
+                ? 'bg-white dark:bg-slate-800 text-slate-950 dark:text-white shadow-sm'
+                : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <CalendarIcon className="w-4 h-4 text-amber-500" />
+            <span>{pickLang(lang, 'Kalendář & Statistiky', 'Calendar & Stats', 'Kalender & Statistik')}</span>
+          </button>
+        </div>
+
         {/* Category Filter Tabs */}
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           {([
@@ -282,7 +335,10 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
               <button
                 key={cat.id}
                 type="button"
-                onClick={() => setCategoryFilter(cat.id)}
+                onClick={() => {
+                  setCategoryFilter(cat.id);
+                  setSelectedCalendarDate(null);
+                }}
                 className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-bold transition-colors shrink-0 border flex items-center gap-1.5 ${
                   categoryFilter === cat.id
                     ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-950 border-slate-900 dark:border-white'
@@ -295,6 +351,9 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
             );
           })}
         </div>
+
+        {logbookTab === 'list' && (
+          <>
 
         {/* Segment vs Full Climb Filter */}
         <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
@@ -538,99 +597,297 @@ export const LogbookModal: React.FC<LogbookModalProps> = ({
             </div>
           )))}
         </div>
-      </div>
+          </>
+        )}
 
-      {/* Floating Video Preview & Management Modal */}
-      {activeVideoRun && (vaultObjectUrl || activeVideoRun.videoUrl) && (
-        <div className="fixed inset-0 z-60 bg-black/75 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in">
-          <div className="bg-slate-950 border border-slate-800 rounded-3xl max-w-lg w-full p-4 sm:p-5 text-white space-y-3.5 shadow-2xl">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-              <div>
-                <div className="flex items-center gap-2">
-                  <Video className="w-4 h-4 text-red-500" />
-                  <span className="font-bold text-sm">
-                    {pickLang(lang, 'Záznam', 'Clip', 'Aufnahme')} {activeVideoRun.totalTime.toFixed(3)}s · {activeVideoRun.gym || activeVideoRun.climberName}
-                  </span>
-                </div>
-                <div className="text-[10px] text-emerald-400 font-medium mt-0.5">
-                  📱 {pickLang(lang, 'Uloženo lokálně v paměti telefonu (neodesílá se na server)', 'Stored locally on device (never uploaded)', 'Lokal auf dem Gerät gespeichert (kein Server-Upload)')}
-                </div>
+        {logbookTab === 'calendar' && (
+          <div className="space-y-4">
+            {/* Summary Metrics Grid */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
+                  {pickLang(lang, 'Osobní rekord', 'Personal Best', 'Bestzeit')}
+                </span>
+                <span className="text-lg font-mono font-black text-red-600 dark:text-red-400 tabular-nums mt-0.5 block">
+                  {bestTime > 0 ? `${bestTime.toFixed(3)}s` : '—'}
+                </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveVideoRun(null)}
-                className="w-8 h-8 rounded-full flex items-center justify-center text-slate-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
+                  {pickLang(lang, 'Tréninků v měsíci', 'Monthly Days', 'Monatstage')}
+                </span>
+                <span className="text-lg font-mono font-black text-slate-900 dark:text-white tabular-nums mt-0.5 block">
+                  {calendarData.activeDaysCount}
+                </span>
+                <span className="text-[10px] text-slate-400">
+                  {calendarData.totalRunsThisMonth} {pickLang(lang, 'výlezů', 'runs', 'Läufe')}
+                </span>
+              </div>
+              <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
+                  {pickLang(lang, 'Průměrná reakce', 'Avg Reaction', 'Ø Reaktion')}
+                </span>
+                <span className="text-lg font-mono font-black text-amber-500 tabular-nums mt-0.5 block">
+                  {avgReaction}
+                </span>
+              </div>
+              <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
+                  {pickLang(lang, 'Konzistence', 'Consistency', 'Konstanz')}
+                </span>
+                <span className="text-lg font-mono font-black text-emerald-500 tabular-nums mt-0.5 block">
+                  {consistencyPct}
+                </span>
+              </div>
             </div>
 
-            <div className="relative aspect-video rounded-2xl overflow-hidden bg-black border border-slate-800">
-              <video
-                src={vaultObjectUrl || activeVideoRun.videoUrl}
-                controls
-                autoPlay
-                playsInline
-                className="w-full h-full object-contain"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => void handleDownloadFromLogbook()}
-                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1.5 transition-colors"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{pickLang(lang, 'Uložit do telefonu', 'Save to Phone', 'Auf Handy speichern')}</span>
-                </button>
-                {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+            {/* Interactive Monthly Calendar */}
+            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-bold text-sm text-slate-900 dark:text-white">
+                  <TrendingUp className="w-4 h-4 text-red-600" />
+                  <span>{monthLabel}</span>
+                </div>
+                <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={() => void handleShareFromLogbook()}
-                    className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold flex items-center gap-1.5 transition-colors"
+                    onClick={() => openCalendarEventForm(selectedCalendarDate || getLocalTodayKey())}
+                    className="min-h-[34px] px-2.5 py-1 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center gap-1 shadow-sm transition-colors"
                   >
-                    <Share2 className="w-3.5 h-3.5" />
-                    <span>{pickLang(lang, 'Do Galerie / Sdílet', 'Gallery / Share', 'Galerie / Teilen')}</span>
-                  </button>
-                )}
-              </div>
-
-              {confirmDeleteVideoId === activeVideoRun.id ? (
-                <div className="flex items-center gap-1.5 p-1 bg-red-950/70 rounded-xl border border-red-900">
-                  <span className="text-[11px] text-red-300 px-1 font-bold">
-                    {pickLang(lang, 'Opravdu smazat?', 'Delete video?', 'Wirklich löschen?')}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => confirmDeleteVideo(activeVideoRun.id)}
-                    className="px-2.5 py-1 bg-red-600 hover:bg-red-700 text-white rounded-lg text-[11px] font-bold"
-                  >
-                    {pickLang(lang, 'Ano, smazat', 'Yes, delete', 'Ja, löschen')}
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>{pickLang(lang, 'Událost', 'Event', 'Termin')}</span>
                   </button>
                   <button
                     type="button"
-                    onClick={() => setConfirmDeleteVideoId(null)}
-                    className="px-2 py-1 bg-slate-800 text-slate-300 hover:bg-slate-700 rounded-lg text-[11px]"
+                    onClick={() => {
+                      if (calendarMonth === 0) {
+                        setCalendarMonth(11);
+                        setCalendarYear((y) => y - 1);
+                      } else {
+                        setCalendarMonth((m) => m - 1);
+                      }
+                      setSelectedCalendarDate(null);
+                    }}
+                    className="min-h-[34px] min-w-[34px] rounded-xl flex items-center justify-center hover:bg-slate-200 dark:hover:bg-slate-800"
                   >
-                    {pickLang(lang, 'Zrušit', 'Cancel', 'Abbrechen')}
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (calendarMonth === 11) {
+                        setCalendarMonth(0);
+                        setCalendarYear((y) => y + 1);
+                      } else {
+                        setCalendarMonth((m) => m + 1);
+                      }
+                      setSelectedCalendarDate(null);
+                    }}
+                    className="min-h-[34px] min-w-[34px] rounded-xl flex items-center justify-center hover:bg-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <ChevronRight className="w-4 h-4" />
                   </button>
                 </div>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmDeleteVideoId(activeVideoRun.id)}
-                  className="px-3 py-1.5 rounded-xl bg-red-950/50 hover:bg-red-900/60 text-red-400 font-bold flex items-center gap-1.5 transition-colors border border-red-900/50"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>{pickLang(lang, 'Smazat video', 'Delete Video', 'Video löschen')}</span>
-                </button>
+              </div>
+
+              {calendarSaveBanner && (
+                <div className="px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900 text-xs font-bold text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2">
+                  <span>{calendarSaveBanner}</span>
+                  <button
+                    type="button"
+                    onClick={() => setCalendarSaveBanner(null)}
+                    className="text-emerald-600 hover:text-emerald-800 dark:text-emerald-400"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              <div className="grid grid-cols-7 gap-1 text-center text-xs">
+                {(lang === 'cs'
+                  ? ['Po', 'Út', 'St', 'Čt', 'Pá', 'So', 'Ne']
+                  : lang === 'de'
+                  ? ['Mo', 'Di', 'Mi', 'Do', 'Fr', 'Sa', 'So']
+                  : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+                ).map((d) => (
+                  <div key={d} className="font-bold text-slate-400 py-1 text-[10px]">
+                    {d}
+                  </div>
+                ))}
+                {Array.from({ length: calendarData.offsetDays }).map((_, idx) => (
+                  <div key={`b-${idx}`} className="min-h-[48px]" />
+                ))}
+                {calendarData.days.map((c) => {
+                  const isSel = selectedCalendarDate === c.dateKey;
+                  const isToday = c.dateKey === getLocalTodayKey();
+                  return (
+                    <button
+                      key={c.dateKey}
+                      type="button"
+                      onClick={() => {
+                        setCalendarSaveBanner(null);
+                        if (c.runs === 0) {
+                          openCalendarEventForm(c.dateKey);
+                        } else {
+                          setSelectedCalendarDate(isSel ? null : c.dateKey);
+                          if (showCalendarEventForm) {
+                            setEventDraftDate(c.dateKey);
+                          }
+                        }
+                      }}
+                      title={
+                        c.runs === 0
+                          ? pickLang(
+                              lang,
+                              'Kliknutím přidáte událost s časy',
+                              'Click to add event & times',
+                              'Klicken zum Hinzufügen'
+                            )
+                          : undefined
+                      }
+                      className={`group p-1 rounded-xl border flex flex-col items-center justify-center min-h-[48px] transition-all cursor-pointer ${
+                        isSel
+                          ? 'ring-2 ring-red-500 bg-red-100/70 dark:bg-red-950/70 border-red-500'
+                          : c.isPB
+                          ? 'bg-red-50 dark:bg-red-950/40 border-red-400'
+                          : c.runs > 0
+                          ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 hover:border-slate-400'
+                          : isToday
+                          ? 'bg-white/60 dark:bg-slate-900/60 border-dashed border-red-300 dark:border-red-900 text-slate-700 dark:text-slate-200 hover:border-red-500'
+                          : 'border-transparent text-slate-500 dark:text-slate-400 hover:bg-white dark:hover:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700'
+                      }`}
+                    >
+                      <span className="font-bold text-[11px]">{c.day}</span>
+                      {c.best ? (
+                        <span className="text-[9px] font-mono font-black text-red-600 dark:text-red-400 tabular-nums">
+                          {c.best}
+                        </span>
+                      ) : c.runs > 0 ? (
+                        <span className="text-[9px] text-slate-400">{c.runs}×</span>
+                      ) : (
+                        <span className="text-[10px] text-slate-300 dark:text-slate-600 opacity-0 group-hover:opacity-100 transition-opacity leading-none">
+                          +
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Outlook-Style Multi-Attempt Event Composer */}
+              {showCalendarEventForm && (
+                <CalendarEventComposer
+                  lang={lang}
+                  initialDate={eventDraftDate}
+                  initialCategory={categoryFilter === 'all' ? currentCategory : categoryFilter}
+                  onClose={() => setShowCalendarEventForm(false)}
+                  onSaved={({ runs: updatedRuns, savedDate, savedCategory, savedCount, climberName }) => {
+                    onRunsChanged(updatedRuns);
+                    if (categoryFilter !== 'all' && categoryFilter !== savedCategory) {
+                      setCategoryFilter(savedCategory);
+                    }
+                    const [yStr, mStr] = savedDate.split('-');
+                    const y = Number(yStr);
+                    const m = Number(mStr) - 1;
+                    if (!isNaN(y) && !isNaN(m) && m >= 0 && m <= 11) {
+                      setCalendarYear(y);
+                      setCalendarMonth(m);
+                    }
+                    setSelectedCalendarDate(savedDate);
+                    setShowCalendarEventForm(false);
+                    setCalendarSaveBanner(
+                      pickLang(
+                        lang,
+                        `✓ Uloženo ${savedCount} pokusů na ${savedDate} (${climberName})`,
+                        `✓ Saved ${savedCount} attempts for ${savedDate} (${climberName})`,
+                        `✓ ${savedCount} Versuche für ${savedDate} (${climberName}) gespeichert`
+                      )
+                    );
+                  }}
+                />
+              )}
+
+              {selectedCalendarDate && selectedDateRuns.length > 0 && (
+                <div className="pt-2 border-t border-slate-200 dark:border-slate-800 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+                      <Flame className="w-3.5 h-3.5 text-red-600" />
+                      <span>
+                        {selectedCalendarDate} ({selectedDateRuns.length})
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => openCalendarEventForm(selectedCalendarDate)}
+                      className="px-2.5 py-1 rounded-lg bg-red-50 dark:bg-red-950/50 text-red-600 dark:text-red-400 text-[11px] font-bold flex items-center gap-1 hover:bg-red-100 dark:hover:bg-red-950"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>{pickLang(lang, 'Přidat pokusy', 'Add attempts', 'Hinzufügen')}</span>
+                    </button>
+                  </div>
+                  {selectedDateRuns.map((run) => (
+                    <div
+                      key={run.id}
+                      className="p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono font-black text-red-600 dark:text-red-400 tabular-nums shrink-0">
+                          {run.totalTime.toFixed(3)}s
+                        </span>
+                        {run.flagEmoji && (
+                          <span className="text-xs leading-none shrink-0">{run.flagEmoji}</span>
+                        )}
+                        <span className="text-slate-600 dark:text-slate-300 truncate">
+                          {run.climberName ? `${run.climberName} · ` : ''}
+                          {getCategoryShortLabel(run.routeCategory)}
+                          {run.notes ? ` · ${run.notes}` : run.gym ? ` · ${run.gym}` : ''}
+                          {!isFullClimbRun(run) && run.segmentLabel ? ` · ${run.segmentLabel}` : ''}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {run.isFalseStart && (
+                          <span className="px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-950 text-red-700 dark:text-red-300 text-[9px] font-bold">
+                            FS
+                          </span>
+                        )}
+                        {(run.videoUrl || vaultRunIds.has(run.id)) && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveVideoRun(run)}
+                            className="px-2 py-1 rounded-lg bg-red-600 text-white text-[10px] font-bold"
+                          >
+                            Video
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => confirmDeleteRun(run.id)}
+                          className="p-1 text-slate-400 hover:text-red-600"
+                          title={pickLang(lang, 'Smazat', 'Delete', 'Löschen')}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
+
+      {/* Shared Coaching Video Player & Management Modal */}
+      <VideoCoachModal
+        run={activeVideoRun}
+        lang={lang}
+        onClose={() => setActiveVideoRun(null)}
+        onOpenAnalysis={(run) => {
+          onSelectRunForAnalysis(run);
+          onClose();
+        }}
+        onDeleteVideo={(runId) => confirmDeleteVideo(runId)}
+      />
     </div>
   );
 };

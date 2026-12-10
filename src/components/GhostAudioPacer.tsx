@@ -11,7 +11,6 @@ import {
   Zap,
   Timer,
   Sparkles,
-  Download,
   X,
   ChevronDown,
   ChevronUp,
@@ -28,12 +27,15 @@ import {
   getBestTimeForCategory,
   getStoredRuns,
   getUserProfile,
+  AppSettings,
+  saveAppSettings,
   SoloGhostConfig,
   SoloFeedbackLevel,
   SoloTargetId,
   saveSoloConfig,
 } from '../utils/storage';
-import { getVaultRunIds, getVideoFromVault, markVideoDownloadedInVault, StoredPhoneVideo } from '../utils/videoVault';
+import { getVaultRunIds } from '../utils/videoVault';
+import { VideoCoachModal } from './VideoCoachModal';
 import { RouteCategory, SpeedRun } from '../types/climbing';
 import { Language, pickLang } from '../utils/i18n';
 
@@ -43,6 +45,8 @@ interface GhostAudioPacerProps {
   runs?: SpeedRun[];
   soloConfig: SoloGhostConfig;
   onSoloConfigChange: (config: SoloGhostConfig) => void;
+  appSettings?: AppSettings;
+  onAppSettingsChange?: (settings: AppSettings) => void;
   onStartSoloSession: (config: SoloGhostConfig) => void;
   onOpenAnalysis?: (run: SpeedRun) => void;
 }
@@ -53,6 +57,8 @@ export const GhostAudioPacer: React.FC<GhostAudioPacerProps> = ({
   runs: runsProp,
   soloConfig,
   onSoloConfigChange,
+  appSettings,
+  onAppSettingsChange,
   onStartSoloSession,
   onOpenAnalysis,
 }) => {
@@ -62,12 +68,9 @@ export const GhostAudioPacer: React.FC<GhostAudioPacerProps> = ({
 
   const [vaultRunIds, setVaultRunIds] = useState<Set<string>>(new Set());
   const [activeCoachVideoRun, setActiveCoachVideoRun] = useState<SpeedRun | null>(null);
-  const [coachVaultVideo, setCoachVaultVideo] = useState<StoredPhoneVideo | null>(null);
-  const [coachVideoUrl, setCoachVideoUrl] = useState<string | null>(null);
-  const [playbackSpeed, setPlaybackSpeed] = useState<number>(0.5);
-  const coachVideoRef = useRef<HTMLVideoElement | null>(null);
 
-  // Collapsible dry-run simulator state
+  // Collapsible advanced options & dry-run simulator state
+  const [showAdvancedAudio, setShowAdvancedAudio] = useState<boolean>(false);
   const [showDrySimulator, setShowDrySimulator] = useState<boolean>(false);
   const [isSimulating, setIsSimulating] = useState<boolean>(false);
   const [simElapsedMs, setSimElapsedMs] = useState<number>(0);
@@ -80,42 +83,24 @@ export const GhostAudioPacer: React.FC<GhostAudioPacerProps> = ({
     void getVaultRunIds().then((ids) => setVaultRunIds(ids));
   }, [runs.length]);
 
-  useEffect(() => {
-    let cancelled = false;
-    let createdUrl: string | null = null;
-    if (!activeCoachVideoRun) {
-      setCoachVaultVideo(null);
-      setCoachVideoUrl(null);
-      return;
-    }
-    void getVideoFromVault(activeCoachVideoRun.id).then((entry) => {
-      if (cancelled) return;
-      setCoachVaultVideo(entry);
-      if (entry?.blob) {
-        createdUrl = URL.createObjectURL(entry.blob);
-        setCoachVideoUrl(createdUrl);
-      } else {
-        setCoachVideoUrl(activeCoachVideoRun.videoUrl || null);
-      }
-    });
-    return () => {
-      cancelled = true;
-      if (createdUrl) {
-        setTimeout(() => URL.revokeObjectURL(createdUrl!), 5000);
-      }
-    };
-  }, [activeCoachVideoRun]);
-
-  useEffect(() => {
-    if (coachVideoRef.current) {
-      coachVideoRef.current.playbackRate = playbackSpeed;
-    }
-  }, [playbackSpeed, coachVideoUrl]);
+  const isVideoRecordingEnabled = appSettings
+    ? appSettings.recordVideoOnRun
+    : soloConfig.autoRecordVideo;
 
   const updateConfig = (partial: Partial<SoloGhostConfig>) => {
     const next: SoloGhostConfig = { ...soloConfig, ...partial };
     saveSoloConfig(next);
     onSoloConfigChange(next);
+  };
+
+  const handleToggleSoloVideoRecording = () => {
+    const nextVal = !isVideoRecordingEnabled;
+    updateConfig({ autoRecordVideo: nextVal });
+    if (appSettings) {
+      const nextSettings: AppSettings = { ...appSettings, recordVideoOnRun: nextVal };
+      saveAppSettings(nextSettings);
+      onAppSettingsChange?.(nextSettings);
+    }
   };
 
   const categoryPb =
@@ -314,57 +299,18 @@ export const GhostAudioPacer: React.FC<GhostAudioPacerProps> = ({
     };
   }, []);
 
-  const handleDownloadCoachingVideo = (run: SpeedRun) => {
-    if (coachVaultVideo?.blob) {
-      const url = URL.createObjectURL(coachVaultVideo.blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = coachVaultVideo.filename;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => {
-        if (a.parentNode) a.parentNode.removeChild(a);
-      }, 1500);
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
-      void markVideoDownloadedInVault(run.id);
-      return;
-    }
-    if (run.videoUrl) {
-      const a = document.createElement('a');
-      a.href = run.videoUrl;
-      a.download = `fifteen_solo_${run.totalTime.toFixed(3)}s.webm`;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => {
-        if (a.parentNode) a.parentNode.removeChild(a);
-      }, 1500);
-    }
-  };
-
   const recentVideoRuns = runs
     .filter((r) => Boolean(r.videoUrl) || vaultRunIds.has(r.id))
     .slice(0, 6);
 
   return (
     <div className="max-w-3xl mx-auto px-3 sm:px-6 py-3 sm:py-5 space-y-4 w-full overflow-x-hidden">
-      {/* Header */}
+      {/* Compact Header */}
       <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
-        <div>
-          <h1 className="text-xl sm:text-2xl font-black text-slate-950 dark:text-white flex items-center gap-2">
-            <Headphones className="w-5 h-5 text-red-600 shrink-0" />
-            <span>{pickLang(lang, 'Sólo kouč do sluchátek (Ghost)', 'Solo Earbud Coach (Ghost)', 'Solo-Kopfhörer-Coach (Ghost)')}</span>
-          </h1>
-          <p className="text-xs text-slate-500">
-            {pickLang(
-              lang,
-              'Telefon na stativu, sluchátka v uších – automatický start, hlášení do uší i video pro rozbor',
-              'Phone on tripod, earbuds in – hands-free start, audio cues, and coaching video',
-              'Handy am Stativ, Kopfhörer im Ohr – Freihand-Start, Audio-Ansagen & Coaching-Video'
-            )}
-          </p>
-        </div>
+        <h1 className="text-lg sm:text-2xl font-black text-slate-950 dark:text-white flex items-center gap-2">
+          <Headphones className="w-5 h-5 text-red-600 shrink-0" />
+          <span>{pickLang(lang, 'Sólo kouč (Ghost)', 'Solo Coach (Ghost)', 'Solo-Coach (Ghost)')}</span>
+        </h1>
 
         <span className="px-3 py-1 bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300 rounded-xl text-xs font-mono font-bold shrink-0">
           {pickLang(lang, 'Cíl:', 'Target:', 'Ziel:')} {targetTime.toFixed(2)}s
@@ -372,33 +318,33 @@ export const GhostAudioPacer: React.FC<GhostAudioPacerProps> = ({
       </div>
 
       {/* STEP 1: Simple Workout Type */}
-      <div className="p-3.5 sm:p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-2.5">
+      <div className="p-3 sm:p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-2">
         <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-          {pickLang(lang, '1. Co dnes trénujete?', '1. What are you training today?', '1. Was trainierst du heute?')}
+          {pickLang(lang, '1. Co trénuješ?', '1. Workout type', '1. Training')}
         </span>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <div className="grid grid-cols-2 gap-2">
           <button
             type="button"
             onClick={() => updateConfig({ mode: 'full_climb' })}
-            className={`p-3.5 rounded-2xl border text-left transition-all ${
+            className={`min-h-[52px] p-3 rounded-2xl border text-left transition-all ${
               soloConfig.mode === 'full_climb'
                 ? 'bg-red-50 dark:bg-red-950/40 border-red-500 ring-2 ring-red-500/20 text-slate-950 dark:text-white'
                 : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
             }`}
           >
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-black flex items-center gap-1.5">
-                <Timer className="w-4 h-4 text-red-600" />
-                {pickLang(lang, 'Celý výlez + Video koučing', 'Full Climb + Video Coaching', 'Kompletter Climb + Video-Coaching')}
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-xs sm:text-sm font-black flex items-center gap-1.5">
+                <Timer className="w-4 h-4 text-red-600 shrink-0" />
+                {pickLang(lang, 'Celý výlez', 'Full Climb', 'Ganzer Lauf')}
               </span>
-              {soloConfig.mode === 'full_climb' && <Check className="w-4 h-4 text-red-600" />}
+              {soloConfig.mode === 'full_climb' && <Check className="w-4 h-4 text-red-600 shrink-0" />}
             </div>
-            <p className="text-[11px] text-slate-500 mt-1">
+            <p className="hidden sm:block text-[11px] text-slate-500 mt-1">
               {pickLang(
                 lang,
-                'Měří celý čas, hlásí mezičasy i výsledek do uší a natáčí video s AI body',
-                'Times the full climb, speaks splits & finish time to earbuds, and records AI video',
-                'Misst Gesamtzeit, sagt Splits & Endzeit ins Ohr und nimmt AI-Video auf'
+                'Měří celý čas, hlásí mezičasy do uší a natáčí video',
+                'Times full climb, speaks splits to earbuds & records video',
+                'Misst Gesamtzeit, sagt Splits ins Ohr & nimmt Video auf'
               )}
             </p>
           </button>
@@ -406,25 +352,25 @@ export const GhostAudioPacer: React.FC<GhostAudioPacerProps> = ({
           <button
             type="button"
             onClick={() => updateConfig({ mode: 'reaction_drill', restTimerSec: soloConfig.restTimerSec === 0 ? 20 : soloConfig.restTimerSec })}
-            className={`p-3.5 rounded-2xl border text-left transition-all ${
+            className={`min-h-[52px] p-3 rounded-2xl border text-left transition-all ${
               soloConfig.mode === 'reaction_drill'
                 ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-500 ring-2 ring-amber-500/20 text-slate-950 dark:text-white'
                 : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
             }`}
           >
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-black flex items-center gap-1.5">
-                <Zap className="w-4 h-4 text-amber-500" />
-                {pickLang(lang, 'Startovní reakce (Dril)', 'Start Reaction (Drill)', 'Startreaktion (Drill)')}
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-xs sm:text-sm font-black flex items-center gap-1.5">
+                <Zap className="w-4 h-4 text-amber-500 shrink-0" />
+                {pickLang(lang, 'Startovní reakce', 'Reaction Drill', 'Startreaktion')}
               </span>
-              {soloConfig.mode === 'reaction_drill' && <Check className="w-4 h-4 text-amber-500" />}
+              {soloConfig.mode === 'reaction_drill' && <Check className="w-4 h-4 text-amber-500 shrink-0" />}
             </div>
-            <p className="text-[11px] text-slate-500 mt-1">
+            <p className="hidden sm:block text-[11px] text-slate-500 mt-1">
               {pickLang(
                 lang,
-                'Ostrý IFSC výbuch na 3–4 kroky, ihned hlásí reakci v ms a uloží klip startu',
-                'Sharp IFSC explosion for 3–4 moves, announces reaction in ms & saves start clip',
-                'Scharfer IFSC-Start auf 3–4 Züge, sagt Reaktion in ms an & speichert Start-Clip'
+                'Ostrý IFSC start na 3–4 kroky, hlásí reakci v ms',
+                'Sharp IFSC launch for 3–4 moves, announces reaction in ms',
+                'Scharfer IFSC-Start auf 3–4 Züge, sagt Reaktion in ms an'
               )}
             </p>
           </button>
@@ -432,92 +378,92 @@ export const GhostAudioPacer: React.FC<GhostAudioPacerProps> = ({
       </div>
 
       {/* STEP 2: How to start hands-free from the wall */}
-      <div className="p-3.5 sm:p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
+      <div className="p-3 sm:p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-2.5">
         <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider block">
-          {pickLang(lang, '2. Jak odstartovat bez chození k telefonu?', '2. How to start without walking to the phone?', '2. Wie ohne Gang zum Handy starten?')}
+          {pickLang(lang, '2. Jak odstartovat?', '2. Start trigger', '2. Start-Auslöser')}
         </span>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        <div className="grid grid-cols-3 gap-1.5 sm:gap-2">
           <button
             type="button"
             onClick={() => toggleTriggerMethod('headphoneButtonTrigger')}
-            className={`p-3 rounded-2xl border text-left transition-all flex items-start justify-between gap-2 ${
+            className={`min-h-[48px] p-2.5 rounded-2xl border text-left transition-all flex items-center justify-between gap-1.5 ${
               soloConfig.headphoneButtonTrigger
                 ? 'bg-blue-50 dark:bg-blue-950/35 border-blue-500 text-slate-950 dark:text-white'
                 : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500'
             }`}
           >
-            <div>
+            <div className="min-w-0">
               <div className="text-xs font-black flex items-center gap-1.5">
                 <Headphones className="w-3.5 h-3.5 text-blue-500 shrink-0" />
-                {pickLang(lang, 'Tlačítko sluchátek', 'Earbud Button', 'Kopfhörer-Taste')}
+                <span className="truncate">{pickLang(lang, 'Sluchátko', 'Earbud', 'Kopfhörer')}</span>
               </div>
-              <div className="text-[10px] text-slate-500 mt-0.5">
-                {pickLang(lang, 'Klepnutí (Play/Pause) na sluchátku', 'Tap Play/Pause on your earbud', 'Tippen (Play/Pause) am Kopfhörer')}
+              <div className="hidden sm:block text-[10px] text-slate-500 mt-0.5">
+                {pickLang(lang, 'Klepnutí na sluchátku', 'Tap earbud Play/Pause', 'Am Kopfhörer tippen')}
               </div>
             </div>
-            {soloConfig.headphoneButtonTrigger && <Check className="w-4 h-4 text-blue-500 shrink-0" />}
+            {soloConfig.headphoneButtonTrigger && <Check className="w-3.5 h-3.5 text-blue-500 shrink-0" />}
           </button>
 
           <button
             type="button"
             onClick={() => toggleTriggerMethod('voiceCommandTrigger')}
-            className={`p-3 rounded-2xl border text-left transition-all flex items-start justify-between gap-2 ${
+            className={`min-h-[48px] p-2.5 rounded-2xl border text-left transition-all flex items-center justify-between gap-1.5 ${
               soloConfig.voiceCommandTrigger
                 ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-500 text-slate-950 dark:text-white'
                 : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500'
             }`}
           >
-            <div>
+            <div className="min-w-0">
               <div className="text-xs font-black flex items-center gap-1.5">
                 <Mic className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-                {pickLang(lang, 'Hlasem („Start“)', 'Voice ("Start")', 'Sprache („Start“)')}
+                <span className="truncate">{pickLang(lang, 'Hlas „Start“', 'Voice', 'Sprache')}</span>
               </div>
-              <div className="text-[10px] text-slate-500 mt-0.5">
-                {pickLang(lang, 'Řeknete „Start“ přímo na chytech', 'Say "Start" right on the holds', 'Sag „Start“ direkt an den Griffen')}
+              <div className="hidden sm:block text-[10px] text-slate-500 mt-0.5">
+                {pickLang(lang, 'Řekneš „Start“ na stěně', 'Say "Start" on the holds', 'Sag „Start“ an der Wand')}
               </div>
             </div>
-            {soloConfig.voiceCommandTrigger && <Check className="w-4 h-4 text-emerald-500 shrink-0" />}
+            {soloConfig.voiceCommandTrigger && <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0" />}
           </button>
 
           <button
             type="button"
             onClick={() => toggleTriggerMethod('autoCameraTrigger')}
-            className={`p-3 rounded-2xl border text-left transition-all flex items-start justify-between gap-2 ${
+            className={`min-h-[48px] p-2.5 rounded-2xl border text-left transition-all flex items-center justify-between gap-1.5 ${
               soloConfig.autoCameraTrigger
                 ? 'bg-purple-50 dark:bg-purple-950/35 border-purple-500 text-slate-950 dark:text-white'
                 : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500'
             }`}
           >
-            <div>
+            <div className="min-w-0">
               <div className="text-xs font-black flex items-center gap-1.5">
                 <Eye className="w-3.5 h-3.5 text-purple-500 shrink-0" />
-                {pickLang(lang, 'Automaticky kamerou', 'Auto Camera Detect', 'Auto-Kamerastart')}
+                <span className="truncate">{pickLang(lang, 'Kamera', 'Camera', 'Kamera')}</span>
               </div>
-              <div className="text-[10px] text-slate-500 mt-0.5">
-                {pickLang(lang, 'Spustí samo po stoupnutí na blok', 'Triggers when you step on the pad', 'Startet automatisch am Startblock')}
+              <div className="hidden sm:block text-[10px] text-slate-500 mt-0.5">
+                {pickLang(lang, 'Stoupnutí na startovní blok', 'Step onto start pad', 'Auf Startpad treten')}
               </div>
             </div>
-            {soloConfig.autoCameraTrigger && <Check className="w-4 h-4 text-purple-500 shrink-0" />}
+            {soloConfig.autoCameraTrigger && <Check className="w-3.5 h-3.5 text-purple-500 shrink-0" />}
           </button>
         </div>
 
         {soloConfig.headphoneButtonTrigger && (
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs border-t border-slate-100 dark:border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 text-xs border-t border-slate-100 dark:border-slate-800">
             <span className="text-slate-600 dark:text-slate-400 font-semibold">
-              {pickLang(lang, 'Čas na nástup po klepnutí na sluchátko:', 'Walk-up delay after earbud tap:', 'Vorlaufzeit nach Kopfhörer-Tipp:')}
+              {pickLang(lang, 'Čas na nástup:', 'Walk-up:', 'Vorlauf:')}
             </span>
             <div className="flex items-center gap-1">
               {([
-                { val: 0, label: pickLang(lang, 'Hned (0s)', 'Instant (0s)', 'Sofort (0s)') },
-                { val: 4, label: pickLang(lang, '4s (Doporučeno)', '4s (Recommended)', '4s (Empfohlen)') },
+                { val: 0, label: '0s' },
+                { val: 4, label: '4s' },
                 { val: 6, label: '6s' },
               ] as const).map((opt) => (
                 <button
                   key={opt.val}
                   type="button"
                   onClick={() => updateConfig({ prepWalkDelaySec: opt.val })}
-                  className={`px-2.5 py-1 rounded-xl font-bold transition-all ${
+                  className={`min-h-[34px] px-3 py-1 rounded-xl font-bold transition-all ${
                     soloConfig.prepWalkDelaySec === opt.val
                       ? 'bg-blue-600 text-white'
                       : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
@@ -589,152 +535,172 @@ export const GhostAudioPacer: React.FC<GhostAudioPacerProps> = ({
           </div>
         )}
 
-        {/* Voice Coaching Level + Rest Interval */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-          <div className="p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">
-            <div className="font-bold text-slate-600 dark:text-slate-400 text-[11px]">
-              {pickLang(lang, 'Hlášení do sluchátek:', 'Earbud feedback:', 'Kopfhörer-Ansagen:')}
-            </div>
-            <div className="flex items-center gap-1">
-              {([
-                { id: 'coach', label: pickLang(lang, 'Plný kouč', 'Full Coach', 'Voll-Coach') },
-                { id: 'minimal', label: pickLang(lang, 'Jen čas', 'Time Only', 'Nur Zeit') },
-                { id: 'silent', label: pickLang(lang, 'Jen tóny', 'Tones Only', 'Nur Töne') },
-              ] as { id: SoloFeedbackLevel; label: string }[]).map((lvl) => (
-                <button
-                  key={lvl.id}
-                  type="button"
-                  onClick={() => updateConfig({ feedbackLevel: lvl.id })}
-                  className={`flex-1 py-1.5 px-2 rounded-xl font-bold transition-all ${
-                    soloConfig.feedbackLevel === lvl.id
-                      ? 'bg-red-600 text-white'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800'
-                  }`}
-                >
-                  {lvl.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">
-            <div className="font-bold text-slate-600 dark:text-slate-400 text-[11px]">
-              {pickLang(lang, 'Pauza mezi pokusy:', 'Rest between attempts:', 'Pause zwischen Versuchen:')}
-            </div>
-            <div className="flex flex-wrap items-center gap-1">
-              {([
-                { sec: 0, label: pickLang(lang, 'Vyp', 'Off', 'Aus') },
-                ...(soloConfig.mode === 'reaction_drill' ? [{ sec: 20 as const, label: '20s' }] : []),
-                { sec: 60, label: '1m' },
-                { sec: 90, label: '1:30' },
-                { sec: 120, label: '2m' },
-                { sec: 180, label: '3m' },
-              ] as const).map((r) => (
-                <button
-                  key={r.sec}
-                  type="button"
-                  onClick={() => updateConfig({ restTimerSec: r.sec })}
-                  className={`px-2.5 py-1.5 rounded-xl font-bold transition-all ${
-                    soloConfig.restTimerSec === r.sec
-                      ? 'bg-red-600 text-white'
-                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800'
-                  }`}
-                >
-                  {r.label}
-                </button>
-              ))}
-            </div>
+        {/* Rest Interval + Video Coaching Toggle */}
+        <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs">
+          <span className="font-bold text-slate-600 dark:text-slate-400 text-[11px]">
+            {pickLang(lang, 'Pauza:', 'Rest:', 'Pause:')}
+          </span>
+          <div className="flex flex-wrap items-center gap-1">
+            {([
+              { sec: 0, label: pickLang(lang, 'Vyp', 'Off', 'Aus') },
+              ...(soloConfig.mode === 'reaction_drill' ? [{ sec: 20 as const, label: '20s' }] : []),
+              { sec: 60, label: '1m' },
+              { sec: 90, label: '1:30' },
+              { sec: 120, label: '2m' },
+              { sec: 180, label: '3m' },
+            ] as const).map((r) => (
+              <button
+                key={r.sec}
+                type="button"
+                onClick={() => updateConfig({ restTimerSec: r.sec })}
+                className={`min-h-[34px] px-2.5 py-1 rounded-xl font-bold transition-all ${
+                  soloConfig.restTimerSec === r.sec
+                    ? 'bg-red-600 text-white'
+                    : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800'
+                }`}
+              >
+                {r.label}
+              </button>
+            ))}
           </div>
         </div>
 
-        {/* Live Audio Pacer Toggles */}
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <button
-            type="button"
-            onClick={() => updateConfig({ liveSplitCues: !soloConfig.liveSplitCues })}
-            className={`px-3 py-2 rounded-xl border font-bold flex items-center gap-1.5 transition-all ${
-              soloConfig.liveSplitCues
-                ? 'bg-red-50 dark:bg-red-950/30 border-red-500 text-red-700 dark:text-red-300'
-                : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500'
-            }`}
-          >
-            <span>{pickLang(lang, 'Živé mezičasy', 'Live Splits', 'Live-Zwischenzeiten')} ({isYouth ? '5m' : '5 / 10m'})</span>
-            <span className="text-[10px] font-black">
-              {soloConfig.liveSplitCues ? pickLang(lang, 'ZAP', 'ON', 'EIN') : pickLang(lang, 'VYP', 'OFF', 'AUS')}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => updateConfig({ enableMetronome: !soloConfig.enableMetronome })}
-            className={`px-3 py-2 rounded-xl border font-bold flex items-center gap-1.5 transition-all ${
-              soloConfig.enableMetronome
-                ? 'bg-red-50 dark:bg-red-950/30 border-red-500 text-red-700 dark:text-red-300'
-                : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500'
-            }`}
-          >
-            <span>{pickLang(lang, 'Metronom kroků', 'Step Metronome', 'Schritt-Metronom')} ({soloConfig.cadenceBpm} BPM)</span>
-            <span className="text-[10px] font-black">
-              {soloConfig.enableMetronome ? pickLang(lang, 'ZAP', 'ON', 'EIN') : pickLang(lang, 'VYP', 'OFF', 'AUS')}
-            </span>
-          </button>
-
-          {soloConfig.enableMetronome && (
-            <div className="flex items-center gap-1">
-              {([195, 210, 225] as const).map((bpm) => (
-                <button
-                  key={bpm}
-                  type="button"
-                  onClick={() => updateConfig({ cadenceBpm: bpm })}
-                  className={`px-2 py-1 rounded-lg font-bold ${
-                    soloConfig.cadenceBpm === bpm
-                      ? 'bg-red-600 text-white'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-500'
-                  }`}
-                >
-                  {bpm}
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-
-        {/* Video Recording for Coaching Switch */}
+        {/* Video Recording for Coaching Switch (compact on mobile) */}
         <button
           type="button"
-          onClick={() => updateConfig({ autoRecordVideo: !soloConfig.autoRecordVideo })}
-          className={`w-full p-3 rounded-2xl border text-left flex items-center justify-between gap-3 transition-all ${
-            soloConfig.autoRecordVideo
+          onClick={handleToggleSoloVideoRecording}
+          className={`w-full min-h-[48px] p-3 rounded-2xl border text-left flex items-center justify-between gap-3 transition-all ${
+            isVideoRecordingEnabled
               ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-500 text-emerald-900 dark:text-emerald-200'
               : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
           }`}
         >
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 min-w-0">
             <div
-              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                soloConfig.autoRecordVideo ? 'bg-emerald-600 text-white' : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
+              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                isVideoRecordingEnabled ? 'bg-emerald-600 text-white' : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
               }`}
             >
               <Video className="w-4 h-4" />
             </div>
-            <div>
-              <div className="text-xs font-black">
-                {pickLang(lang, 'Natáčet video každého pokusu pro následný koučing', 'Record video of every attempt for coaching', 'Jeden Versuch für späteres Coaching filmen')}
+            <div className="min-w-0">
+              <div className="text-xs font-black truncate">
+                {pickLang(lang, 'Natáčet video pro koučing', 'Record coaching video', 'Coaching-Video aufnehmen')}
               </div>
-              <div className="text-[11px] opacity-80">
+              <div className="hidden sm:block text-[11px] opacity-80">
                 {pickLang(
                   lang,
-                  'Videa se automaticky ukládají do telefonu (s AI body i časem), bez nutnosti chodit ke stativu',
-                  'Videos save automatically on your phone (with AI skeleton & time), no tripod trips needed',
-                  'Videos werden lokal auf dem Handy gespeichert (mit AI-Skelett & Zeit), kein Gang zum Stativ nötig'
+                  'Automaticky se uloží do telefonu pro slow-mo rozbor',
+                  'Saves locally for slow-mo review',
+                  'Speichert lokal für Slow-Mo-Analyse'
                 )}
               </div>
             </div>
           </div>
           <span className="px-2.5 py-1 rounded-lg text-[10px] font-black bg-black/10 dark:bg-white/10 shrink-0">
-            {soloConfig.autoRecordVideo ? pickLang(lang, 'ZAP', 'ON', 'EIN') : pickLang(lang, 'VYP', 'OFF', 'AUS')}
+            {isVideoRecordingEnabled ? pickLang(lang, 'ZAP', 'ON', 'EIN') : pickLang(lang, 'VYP', 'OFF', 'AUS')}
           </span>
         </button>
+
+        {/* Collapsible Advanced Audio & Pace Settings */}
+        <div className="border-t border-slate-100 dark:border-slate-800 pt-2">
+          <button
+            type="button"
+            onClick={() => setShowAdvancedAudio((prev) => !prev)}
+            className="w-full min-h-[38px] px-2 flex items-center justify-between text-xs font-bold text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+          >
+            <span>
+              {pickLang(
+                lang,
+                'Další nastavení (hlas, mezičasy, metronom)',
+                'More options (voice, splits, metronome)',
+                'Weitere Optionen (Sprache, Splits, Metronom)'
+              )}
+            </span>
+            {showAdvancedAudio ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+          </button>
+
+          {showAdvancedAudio && (
+            <div className="pt-2 space-y-2.5 text-xs">
+              <div className="p-2.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5">
+                <div className="font-bold text-slate-600 dark:text-slate-400 text-[11px]">
+                  {pickLang(lang, 'Hlášení do sluchátek:', 'Earbud feedback:', 'Kopfhörer-Ansagen:')}
+                </div>
+                <div className="flex items-center gap-1">
+                  {([
+                    { id: 'coach', label: pickLang(lang, 'Plný kouč', 'Full Coach', 'Voll-Coach') },
+                    { id: 'minimal', label: pickLang(lang, 'Jen čas', 'Time Only', 'Nur Zeit') },
+                    { id: 'silent', label: pickLang(lang, 'Jen tóny', 'Tones Only', 'Nur Töne') },
+                  ] as { id: SoloFeedbackLevel; label: string }[]).map((lvl) => (
+                    <button
+                      key={lvl.id}
+                      type="button"
+                      onClick={() => updateConfig({ feedbackLevel: lvl.id })}
+                      className={`flex-1 py-1.5 px-2 rounded-xl font-bold transition-all ${
+                        soloConfig.feedbackLevel === lvl.id
+                          ? 'bg-red-600 text-white'
+                          : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800'
+                      }`}
+                    >
+                      {lvl.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => updateConfig({ liveSplitCues: !soloConfig.liveSplitCues })}
+                  className={`px-3 py-2 rounded-xl border font-bold flex items-center gap-1.5 transition-all ${
+                    soloConfig.liveSplitCues
+                      ? 'bg-red-50 dark:bg-red-950/30 border-red-500 text-red-700 dark:text-red-300'
+                      : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500'
+                  }`}
+                >
+                  <span>{pickLang(lang, 'Živé mezičasy', 'Live Splits', 'Live-Zwischenzeiten')} ({isYouth ? '5m' : '5 / 10m'})</span>
+                  <span className="text-[10px] font-black">
+                    {soloConfig.liveSplitCues ? pickLang(lang, 'ZAP', 'ON', 'EIN') : pickLang(lang, 'VYP', 'OFF', 'AUS')}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => updateConfig({ enableMetronome: !soloConfig.enableMetronome })}
+                  className={`px-3 py-2 rounded-xl border font-bold flex items-center gap-1.5 transition-all ${
+                    soloConfig.enableMetronome
+                      ? 'bg-red-50 dark:bg-red-950/30 border-red-500 text-red-700 dark:text-red-300'
+                      : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500'
+                  }`}
+                >
+                  <span>{pickLang(lang, 'Metronom', 'Metronome', 'Metronom')} ({soloConfig.cadenceBpm})</span>
+                  <span className="text-[10px] font-black">
+                    {soloConfig.enableMetronome ? pickLang(lang, 'ZAP', 'ON', 'EIN') : pickLang(lang, 'VYP', 'OFF', 'AUS')}
+                  </span>
+                </button>
+
+                {soloConfig.enableMetronome && (
+                  <div className="flex items-center gap-1">
+                    {([195, 210, 225] as const).map((bpm) => (
+                      <button
+                        key={bpm}
+                        type="button"
+                        onClick={() => updateConfig({ cadenceBpm: bpm })}
+                        className={`px-2 py-1 rounded-lg font-bold ${
+                          soloConfig.cadenceBpm === bpm
+                            ? 'bg-red-600 text-white'
+                            : 'bg-slate-100 dark:bg-slate-800 text-slate-500'
+                        }`}
+                      >
+                        {bpm}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
 
         {/* Main Launch CTA */}
         <button
@@ -879,88 +845,13 @@ export const GhostAudioPacer: React.FC<GhostAudioPacerProps> = ({
         )}
       </div>
 
-      {/* Coaching Slow-Mo Video Review Modal */}
-      {activeCoachVideoRun && coachVideoUrl && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-slate-950 border border-slate-800 rounded-3xl max-w-lg w-full p-4 text-white space-y-3 shadow-2xl">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-              <div>
-                <div className="font-black text-sm flex items-center gap-2">
-                  <Video className="w-4 h-4 text-red-500" />
-                  <span>{pickLang(lang, 'Koučing video', 'Coaching video', 'Coaching-Video')} · {activeCoachVideoRun.totalTime.toFixed(3)}s</span>
-                </div>
-                <div className="text-[11px] text-slate-400 font-mono">
-                  {pickLang(lang, 'Reakce', 'Reaction', 'Reaktion')} {activeCoachVideoRun.reactionTime.toFixed(3)}s · {pickLang(lang, 'Úseky', 'Splits', 'Splits')}{' '}
-                  {activeCoachVideoRun.splits.split2 === 0
-                    ? `${activeCoachVideoRun.splits.split1.toFixed(2)} / ${activeCoachVideoRun.splits.split3.toFixed(2)}s`
-                    : `${activeCoachVideoRun.splits.split1.toFixed(2)} / ${activeCoachVideoRun.splits.split2.toFixed(2)} / ${activeCoachVideoRun.splits.split3.toFixed(2)}s`}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setActiveCoachVideoRun(null)}
-                className="w-8 h-8 rounded-full flex items-center justify-center text-slate-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="relative aspect-video rounded-2xl overflow-hidden bg-black border border-slate-800">
-              <video
-                ref={coachVideoRef}
-                src={coachVideoUrl}
-                controls
-                autoPlay
-                playsInline
-                className="w-full h-full object-contain"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-1">
-                <span className="text-slate-400 mr-1">{pickLang(lang, 'Rychlost:', 'Speed:', 'Tempo:')}</span>
-                {[0.25, 0.5, 1].map((spd) => (
-                  <button
-                    key={spd}
-                    type="button"
-                    onClick={() => setPlaybackSpeed(spd)}
-                    className={`px-2 py-1 rounded-lg font-mono font-bold ${
-                      playbackSpeed === spd ? 'bg-red-600 text-white' : 'bg-slate-800 text-slate-300'
-                    }`}
-                  >
-                    {spd}×
-                  </button>
-                ))}
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => handleDownloadCoachingVideo(activeCoachVideoRun)}
-                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{pickLang(lang, 'Uložit do telefonu', 'Save to Phone', 'Auf Handy speichern')}</span>
-                </button>
-                {onOpenAnalysis && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const run = activeCoachVideoRun;
-                      setActiveCoachVideoRun(null);
-                      onOpenAnalysis(run);
-                    }}
-                    className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold flex items-center gap-1"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>{pickLang(lang, 'Rozbor', 'Analysis', 'Analyse')}</span>
-                  </button>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Shared Coaching Slow-Mo Video Review Modal */}
+      <VideoCoachModal
+        run={activeCoachVideoRun}
+        lang={lang}
+        onClose={() => setActiveCoachVideoRun(null)}
+        onOpenAnalysis={onOpenAnalysis}
+      />
     </div>
   );
 };

@@ -20,9 +20,11 @@ import { RouteCategory, SpeedRun, WallSegmentConfig } from './types/climbing';
 import {
   getStoredRuns,
   getUserProfile,
+  saveUserProfile,
   UserProfile,
   AppSettings,
   getAppSettings,
+  saveAppSettings,
   SoloGhostConfig,
   getSoloConfig,
   saveSoloConfig,
@@ -82,8 +84,16 @@ export default function App() {
     setWallSegmentConfig(nextSeg);
   };
 
-  const handleCategoryChange = (nextCategory: RouteCategory) => {
+  const handleCategoryChange = (nextCategory: RouteCategory, persistForActiveClimber = false) => {
     setCurrentCategory(nextCategory);
+    if (persistForActiveClimber) {
+      const updatedProfile: UserProfile = {
+        ...profile,
+        defaultCategory: nextCategory,
+      };
+      saveUserProfile(updatedProfile);
+      setProfile(updatedProfile);
+    }
     const nextIsYouth = nextCategory === 'youth_u15' || nextCategory === 'youth_u13';
     const incompatibleForYouth =
       wallSegmentConfig.segmentId === '0_10' ||
@@ -136,12 +146,12 @@ export default function App() {
         onOpenAuth={() => setShowAuthModal(true)}
         userProfile={profile}
         currentCategory={currentCategory}
-        onSelectCategory={handleCategoryChange}
+        onSelectCategory={(nextCategory) => handleCategoryChange(nextCategory, activeTab === 'timer')}
         lang={lang}
       />
 
       {/* Main Responsive Canvas (Phones & Tablets) */}
-      <main className="flex-1 pb-28 md:pb-12 w-full max-w-full overflow-x-hidden">
+      <main className="flex-1 pb-20 md:pb-8 w-full max-w-full overflow-x-hidden">
         {activeTab === 'timer' && (
           <SmartTimer
             onRunFinished={handleRunFinished}
@@ -151,6 +161,10 @@ export default function App() {
             lang={lang}
             userProfile={profile}
             appSettings={appSettings}
+            onUpdateAppSettings={(nextSettings) => {
+              saveAppSettings(nextSettings);
+              setAppSettings(nextSettings);
+            }}
             soloConfig={soloConfig}
             onSoloConfigChange={(nextSolo) => {
               saveSoloConfig(nextSolo);
@@ -162,10 +176,9 @@ export default function App() {
             segmentLaunchNonce={segmentLaunchNonce}
             onProfileSwitched={(switched) => {
               setProfile(switched);
-              if (switched.defaultCategory) {
-                handleCategoryChange(switched.defaultCategory);
-              }
+              handleCategoryChange(switched.defaultCategory || 'adults_15m');
             }}
+            onOpenGhostTab={() => setActiveTab('ghost')}
             onDeleteRun={(runId) => {
               const updated = runs.filter((r) => r.id !== runId);
               handleRunsChanged(updated);
@@ -194,10 +207,20 @@ export default function App() {
               saveSoloConfig(nextSolo);
               setSoloConfig(nextSolo);
             }}
+            appSettings={appSettings}
+            onAppSettingsChange={(nextSettings) => {
+              saveAppSettings(nextSettings);
+              setAppSettings(nextSettings);
+            }}
             onStartSoloSession={(nextSolo) => {
               const activeSolo = { ...nextSolo, enabled: true };
               saveSoloConfig(activeSolo);
               setSoloConfig(activeSolo);
+              if (activeSolo.autoRecordVideo !== appSettings.recordVideoOnRun) {
+                const syncedSettings = { ...appSettings, recordVideoOnRun: activeSolo.autoRecordVideo };
+                saveAppSettings(syncedSettings);
+                setAppSettings(syncedSettings);
+              }
               if (activeSolo.headphoneButtonTrigger) {
                 // Warm up silent MediaSession inside active click gesture
                 startHeadphoneRemoteControl({ onPrimary: () => {} });
@@ -234,7 +257,10 @@ export default function App() {
           <Leaderboards
             lang={lang}
             runs={runs}
-            onRunsChanged={handleRunsChanged}
+            onRunsChanged={(updatedRuns) => {
+              handleRunsChanged(updatedRuns);
+              setProfile(getUserProfile());
+            }}
             userProfile={profile}
             onOpenAuth={() => setShowAuthModal(true)}
             currentCategory={currentCategory}
@@ -254,7 +280,10 @@ export default function App() {
             setCurrentSelectedRun(run);
             setActiveTab('splits');
           }}
-          onRunsChanged={handleRunsChanged}
+          onRunsChanged={(updatedRuns) => {
+            handleRunsChanged(updatedRuns);
+            setProfile(getUserProfile());
+          }}
           lang={lang}
           currentCategory={currentCategory}
         />
@@ -275,14 +304,14 @@ export default function App() {
         <AuthModal
           onClose={() => {
             setShowAuthModal(false);
-            setProfile(getUserProfile());
+            const latest = getUserProfile();
+            setProfile(latest);
+            handleCategoryChange(latest.defaultCategory || 'adults_15m');
             setRuns(getStoredRuns());
           }}
           onProfileUpdated={(updatedProfile) => {
             setProfile(updatedProfile);
-            if (updatedProfile.defaultCategory) {
-              handleCategoryChange(updatedProfile.defaultCategory);
-            }
+            handleCategoryChange(updatedProfile.defaultCategory || 'adults_15m');
           }}
           onRunsChanged={handleRunsChanged}
           lang={lang}
@@ -315,12 +344,28 @@ export default function App() {
           onSelectCategory={handleCategoryChange}
           onProfileUpdated={(updatedProfile) => {
             setProfile(updatedProfile);
-            if (updatedProfile.defaultCategory) {
-              handleCategoryChange(updatedProfile.defaultCategory);
-            }
+            handleCategoryChange(updatedProfile.defaultCategory || 'adults_15m');
           }}
           appSettings={appSettings}
-          onAppSettingsChange={setAppSettings}
+          onAppSettingsChange={(nextSettings) => {
+            setAppSettings(nextSettings);
+            if (nextSettings.recordVideoOnRun !== soloConfig.autoRecordVideo) {
+              const syncedSolo = { ...soloConfig, autoRecordVideo: nextSettings.recordVideoOnRun };
+              saveSoloConfig(syncedSolo);
+              setSoloConfig(syncedSolo);
+            }
+          }}
+          onBackupRestored={() => {
+            const restoredRuns = getStoredRuns();
+            const restoredProfile = getUserProfile();
+            setRuns(restoredRuns);
+            setCurrentSelectedRun(restoredRuns[0] || null);
+            setProfile(restoredProfile);
+            setAppSettings(getAppSettings());
+            setSoloConfig(getSoloConfig());
+            setWallSegmentConfig(getWallSegmentConfig());
+            handleCategoryChange(restoredProfile.defaultCategory || 'adults_15m');
+          }}
         />
       )}
     </div>

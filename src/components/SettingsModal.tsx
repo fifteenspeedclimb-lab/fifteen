@@ -1,5 +1,22 @@
-import React, { useState } from 'react';
-import { Volume2, VolumeX, Moon, Sun, Globe, Shield, Play, Check, Users, Mic, Video, Camera } from 'lucide-react';
+import React, { useState, useRef } from 'react';
+import {
+  Volume2,
+  VolumeX,
+  Moon,
+  Sun,
+  Globe,
+  Shield,
+  Play,
+  Check,
+  Users,
+  Mic,
+  Video,
+  Camera,
+  Download,
+  Upload,
+  CheckCircle2,
+  AlertTriangle,
+} from 'lucide-react';
 import { Language, pickLang } from '../utils/i18n';
 import {
   ToneStyle,
@@ -22,6 +39,8 @@ import {
   VideoTimeOverlayMode,
   AiSensitivityPreset,
   DefaultStartMode,
+  exportFullBackupJson,
+  importFullBackupJson,
 } from '../utils/storage';
 
 interface SettingsModalProps {
@@ -38,6 +57,7 @@ interface SettingsModalProps {
   onProfileUpdated?: (profile: UserProfile) => void;
   appSettings?: AppSettings;
   onAppSettingsChange?: (settings: AppSettings) => void;
+  onBackupRestored?: () => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -54,6 +74,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onProfileUpdated,
   appSettings: externalAppSettings,
   onAppSettingsChange,
+  onBackupRestored,
 }) => {
   const [profile, setProfile] = useState<UserProfile>(userProfile || getUserProfile);
   const [audioSettings, setAudioSettings] = useState(getStoredAudioSettings());
@@ -61,14 +82,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     () => externalAppSettings || getAppSettings()
   );
   const [isPlayingTest, setIsPlayingTest] = useState(false);
+  const [backupFeedback, setBackupFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const backupFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const updateAppSetting = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => {
-    setLocalAppSettings((prev) => {
-      const next = { ...prev, [key]: value };
-      saveAppSettings(next);
-      onAppSettingsChange?.(next);
-      return next;
-    });
+    const next = { ...localAppSettings, [key]: value };
+    setLocalAppSettings(next);
+    saveAppSettings(next);
+    onAppSettingsChange?.(next);
   };
 
   const selectedClimberCategory: RouteCategory = profile.defaultCategory || currentCategory || 'adults_15m';
@@ -746,7 +767,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <button
               type="button"
               onClick={() => updateAppSetting('showTimerHints', !localAppSettings.showTimerHints)}
-              className={`p-2.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-all ${
+              className={`min-h-[44px] p-2.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-all ${
                 localAppSettings.showTimerHints
                   ? 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-white font-bold'
                   : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500 font-semibold'
@@ -759,7 +780,149 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {localAppSettings.showTimerHints ? pickLang(lang, 'ZAP', 'ON', 'EIN') : pickLang(lang, 'VYP', 'OFF', 'AUS')}
               </span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => updateAppSetting('showPoseTelemetry', !localAppSettings.showPoseTelemetry)}
+              className={`min-h-[44px] p-2.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-all ${
+                localAppSettings.showPoseTelemetry
+                  ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-500 text-emerald-700 dark:text-emerald-300 font-bold'
+                  : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-500 font-semibold'
+              }`}
+            >
+              <span className="text-[11px]">
+                {pickLang(lang, 'Souřadnice těla v %', 'Pose coordinates (%)', 'Körper-Koordinaten (%)')}
+              </span>
+              <span className="text-[10px] font-black">
+                {localAppSettings.showPoseTelemetry ? pickLang(lang, 'ZAP', 'ON', 'EIN') : pickLang(lang, 'VYP', 'OFF', 'AUS')}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => updateAppSetting('autoAdvanceClimber', !localAppSettings.autoAdvanceClimber)}
+              className={`min-h-[44px] p-2.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-all sm:col-span-2 ${
+                localAppSettings.autoAdvanceClimber
+                  ? 'bg-amber-50 dark:bg-amber-950/30 border-amber-500 text-amber-800 dark:text-amber-300 font-bold'
+                  : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 font-semibold'
+              }`}
+            >
+              <span className="text-[11px]">
+                {pickLang(
+                  lang,
+                  'Trenérská fronta: Auto-přepnout na dalšího lezce po uložení',
+                  'Coach queue: Auto-switch to next climber after save',
+                  'Coach-Warteschlange: Nach Speichern zum nächsten Kletterer'
+                )}
+              </span>
+              <span className="text-[10px] font-black shrink-0">
+                {localAppSettings.autoAdvanceClimber ? pickLang(lang, 'ZAP', 'ON', 'EIN') : pickLang(lang, 'VYP', 'OFF', 'AUS')}
+              </span>
+            </button>
           </div>
+        </div>
+
+        {/* 3D. Full JSON Backup & Restore */}
+        <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-xs font-bold text-slate-600 dark:text-slate-400 flex items-center gap-1.5 uppercase tracking-wider">
+              <Download className="w-3.5 h-3.5 text-red-600" />
+              <span>{pickLang(lang, 'Záloha dat (.json)', 'Data Backup (.json)', 'Datensicherung (.json)')}</span>
+            </label>
+            <span className="text-[10px] text-slate-400">
+              {pickLang(lang, 'Časy, profily, kalibrace', 'Runs, profiles, calibrations', 'Läufe, Profile, Kalibrierung')}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const jsonStr = exportFullBackupJson();
+                const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `fifteen-backup-${new Date().toISOString().slice(0, 10)}.json`;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+                setBackupFeedback({
+                  type: 'ok',
+                  text: pickLang(lang, 'Záloha stažena do zařízení.', 'Backup downloaded to device.', 'Backup heruntergeladen.'),
+                });
+              }}
+              className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-slate-800 dark:hover:bg-slate-700 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>{pickLang(lang, 'Exportovat zálohu', 'Export Backup', 'Backup exportieren')}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => backupFileInputRef.current?.click()}
+              className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-950 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200 text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>{pickLang(lang, 'Obnovit ze zálohy', 'Restore Backup', 'Backup wiederherstellen')}</span>
+            </button>
+
+            <input
+              ref={backupFileInputRef}
+              type="file"
+              accept=".json,application/json"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                if (!file) return;
+                const reader = new FileReader();
+                reader.onload = () => {
+                  const text = typeof reader.result === 'string' ? reader.result : '';
+                  const res = importFullBackupJson(text);
+                  if (res.ok) {
+                    setProfile(getUserProfile());
+                    setLocalAppSettings(getAppSettings());
+                    setAudioSettings(getStoredAudioSettings());
+                    onBackupRestored?.();
+                    setBackupFeedback({
+                      type: 'ok',
+                      text: pickLang(
+                        lang,
+                        `Obnoveno (${res.importedRuns} pokusů, ${res.importedProfiles} profilů).`,
+                        `Restored (${res.importedRuns} runs, ${res.importedProfiles} profiles).`,
+                        `Wiederhergestellt (${res.importedRuns} Läufe, ${res.importedProfiles} Profile).`
+                      ),
+                    });
+                  } else {
+                    setBackupFeedback({
+                      type: 'err',
+                      text: pickLang(lang, 'Neplatný soubor zálohy JSON.', 'Invalid JSON backup file.', 'Ungültige JSON-Backup-Datei.'),
+                    });
+                  }
+                };
+                reader.readAsText(file);
+              }}
+            />
+          </div>
+
+          {backupFeedback && (
+            <div
+              className={`px-3 py-2 rounded-xl text-[11px] font-bold flex items-center gap-1.5 border ${
+                backupFeedback.type === 'ok'
+                  ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-red-50 dark:bg-red-950/30 border-red-300 dark:border-red-800 text-red-700 dark:text-red-300'
+              }`}
+            >
+              {backupFeedback.type === 'ok' ? (
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{backupFeedback.text}</span>
+            </div>
+          )}
         </div>
 
         {/* 4. Quick Actions Hub */}

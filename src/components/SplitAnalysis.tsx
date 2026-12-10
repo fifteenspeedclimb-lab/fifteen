@@ -15,12 +15,16 @@ import {
   Check,
   Swords,
   Flame,
-  ArrowRight
+  ArrowRight,
+  Video,
+  ChevronLeft,
+  ChevronRight
 } from 'lucide-react';
 import { SpeedRun, RouteCategory } from '../types/climbing';
 import { WORLD_RECORDS, SECTION_METRICS } from '../data/speedWallData';
 import { Language, TRANSLATIONS, pickLang } from '../utils/i18n';
 import { getAllProfiles, getBestTimeForCategory, isFullClimbRun } from '../utils/storage';
+import { getVideoFromVault } from '../utils/videoVault';
 
 interface SplitAnalysisProps {
   currentRun?: SpeedRun | null;
@@ -231,11 +235,17 @@ export const SplitAnalysis: React.FC<SplitAnalysisProps> = ({
         name: prof.name,
         flag: prof.flagEmoji || '🇨🇿',
         totalTime: time,
-        splits: {
-          split1: parseFloat((time * 0.28).toFixed(2)),
-          split2: parseFloat((time * 0.35).toFixed(2)),
-          split3: parseFloat((time * 0.37).toFixed(2)),
-        },
+        splits: isYouth
+          ? {
+              split1: parseFloat((time * 0.49).toFixed(2)),
+              split2: 0,
+              split3: parseFloat((time * 0.51).toFixed(2)),
+            }
+          : {
+              split1: parseFloat((time * 0.28).toFixed(2)),
+              split2: parseFloat((time * 0.35).toFixed(2)),
+              split3: parseFloat((time * 0.37).toFixed(2)),
+            },
         reactionTime: 0.135,
         gym: prof.homeGym || pickLang(lang, 'Tréninkový profil', 'Training profile', 'Trainingsprofil'),
         date:
@@ -259,8 +269,13 @@ export const SplitAnalysis: React.FC<SplitAnalysisProps> = ({
     };
   };
 
-  const climberA = getComparisonItem(runIdA || effectiveCurrentRun?.id || defaultWrId);
-  const climberB = getComparisonItem(runIdB || (categoryRuns[1]?.id ?? defaultWrId));
+  const effectiveRunIdA = runIdA || effectiveCurrentRun?.id || defaultWrId;
+  const effectiveRunIdB = runIdB || (categoryRuns[1]?.id ?? defaultWrId);
+  const selectedRunObjA = allRuns.find((r) => r.id === effectiveRunIdA) || null;
+  const selectedRunObjB = allRuns.find((r) => r.id === effectiveRunIdB) || null;
+
+  const climberA = getComparisonItem(effectiveRunIdA);
+  const climberB = getComparisonItem(effectiveRunIdB);
   const isSameNameComparison =
     compareScope === 'same_climber' ||
     climberA.name.trim().toLowerCase() === climberB.name.trim().toLowerCase();
@@ -271,6 +286,121 @@ export const SplitAnalysis: React.FC<SplitAnalysisProps> = ({
     ? `${pickLang(lang, 'Pokus B', 'Attempt B', 'Versuch B')} (${climberB.totalTime.toFixed(3)}s)`
     : climberB.name;
   const compareMaxDuration = Math.max(climberA.totalTime, climberB.totalTime);
+
+  // Side-by-Side Real Video Comparison state
+  const [sideVideoUrlA, setSideVideoUrlA] = useState<string | null>(null);
+  const [sideVideoUrlB, setSideVideoUrlB] = useState<string | null>(null);
+  const [sideVideosPlaying, setSideVideosPlaying] = useState<boolean>(false);
+  const [sideVideoSpeed, setSideVideoSpeed] = useState<number>(0.5);
+  const sideVideoRefA = useRef<HTMLVideoElement | null>(null);
+  const sideVideoRefB = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    if (analysisMode !== 'compare') {
+      setSideVideosPlaying(false);
+      return;
+    }
+    let cancelled = false;
+    const revokables: string[] = [];
+
+    const loadPair = async () => {
+      setSideVideosPlaying(false);
+      const resolveUrl = async (run: SpeedRun | null): Promise<string | null> => {
+        if (!run) return null;
+        try {
+          const entry = await getVideoFromVault(run.id);
+          if (entry?.blob && !cancelled) {
+            const url = URL.createObjectURL(entry.blob);
+            revokables.push(url);
+            return url;
+          }
+        } catch {
+          // ignore vault read fallback
+        }
+        return run.videoUrl || null;
+      };
+
+      const [urlA, urlB] = await Promise.all([
+        resolveUrl(selectedRunObjA),
+        resolveUrl(selectedRunObjB),
+      ]);
+      if (!cancelled) {
+        setSideVideoUrlA(urlA);
+        setSideVideoUrlB(urlB);
+      }
+    };
+
+    void loadPair();
+
+    return () => {
+      cancelled = true;
+      revokables.forEach((u) => {
+        try {
+          URL.revokeObjectURL(u);
+        } catch {
+          // ignore
+        }
+      });
+    };
+  }, [analysisMode, selectedRunObjA?.id, selectedRunObjB?.id, selectedRunObjA?.videoUrl, selectedRunObjB?.videoUrl]);
+
+  const startOffsetA = selectedRunObjA?.videoTiming?.climbStartSec ?? 0;
+  const startOffsetB = selectedRunObjB?.videoTiming?.climbStartSec ?? 0;
+
+  const toggleSideVideosPlay = () => {
+    const vids = [sideVideoRefA.current, sideVideoRefB.current].filter(
+      (v): v is HTMLVideoElement => Boolean(v)
+    );
+    if (vids.length === 0) return;
+
+    if (sideVideosPlaying) {
+      vids.forEach((v) => v.pause());
+      setSideVideosPlaying(false);
+      return;
+    }
+
+    if (sideVideoRefA.current && sideVideoRefA.current.currentTime >= (sideVideoRefA.current.duration || 9999) - 0.05) {
+      sideVideoRefA.current.currentTime = startOffsetA;
+    }
+    if (sideVideoRefB.current && sideVideoRefB.current.currentTime >= (sideVideoRefB.current.duration || 9999) - 0.05) {
+      sideVideoRefB.current.currentTime = startOffsetB;
+    }
+    vids.forEach((v) => {
+      v.playbackRate = sideVideoSpeed;
+      void v.play().catch(() => {});
+    });
+    setSideVideosPlaying(true);
+  };
+
+  const resetSideVideos = () => {
+    setSideVideosPlaying(false);
+    if (sideVideoRefA.current) {
+      sideVideoRefA.current.pause();
+      sideVideoRefA.current.currentTime = startOffsetA;
+    }
+    if (sideVideoRefB.current) {
+      sideVideoRefB.current.pause();
+      sideVideoRefB.current.currentTime = startOffsetB;
+    }
+  };
+
+  const stepSideVideosFrame = (direction: -1 | 1) => {
+    setSideVideosPlaying(false);
+    const stepSec = 1 / 30;
+    [sideVideoRefA.current, sideVideoRefB.current].forEach((v) => {
+      if (!v) return;
+      v.pause();
+      const dur = Number.isFinite(v.duration) ? v.duration : 9999;
+      v.currentTime = Math.max(0, Math.min(dur, v.currentTime + direction * stepSec));
+    });
+  };
+
+  const handleSideVideoSpeed = (spd: number) => {
+    setSideVideoSpeed(spd);
+    [sideVideoRefA.current, sideVideoRefB.current].forEach((v) => {
+      if (v) v.playbackRate = spd;
+    });
+  };
 
   // Playback loop
   useEffect(() => {
@@ -908,12 +1038,20 @@ export const SplitAnalysis: React.FC<SplitAnalysisProps> = ({
                   <span className="font-mono text-red-400">{heightA.toFixed(1)}m</span>
                 </div>
                 <div className="h-44 bg-slate-900 rounded-2xl relative overflow-hidden border border-slate-800 p-2 flex flex-col justify-end">
-                  <div className="absolute top-[33.3%] left-0 right-0 border-b border-dashed border-slate-700/80 text-[9px] text-slate-500 pl-2">
-                    {isYouth ? '6.6m Split' : `10m ${pickLang(lang, 'Úsek', 'Split', 'Split')}`}
-                  </div>
-                  <div className="absolute top-[66.6%] left-0 right-0 border-b border-dashed border-slate-700/80 text-[9px] text-slate-500 pl-2">
-                    {isYouth ? '3.3m Split' : `5m ${pickLang(lang, 'Úsek', 'Split', 'Split')}`}
-                  </div>
+                  {compareUsesSingleMid ? (
+                    <div className="absolute top-[50%] left-0 right-0 border-b border-dashed border-slate-700/80 text-[9px] text-slate-500 pl-2">
+                      5m {pickLang(lang, 'Mezičas', 'Split', 'Split')}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="absolute top-[33.3%] left-0 right-0 border-b border-dashed border-slate-700/80 text-[9px] text-slate-500 pl-2">
+                        {isYouth ? '6.6m Split' : `10m ${pickLang(lang, 'Úsek', 'Split', 'Split')}`}
+                      </div>
+                      <div className="absolute top-[66.6%] left-0 right-0 border-b border-dashed border-slate-700/80 text-[9px] text-slate-500 pl-2">
+                        {isYouth ? '3.3m Split' : `5m ${pickLang(lang, 'Úsek', 'Split', 'Split')}`}
+                      </div>
+                    </>
+                  )}
                   <div
                     className="w-full bg-gradient-to-t from-red-600 to-red-400 rounded-xl transition-all duration-75 relative flex items-center justify-center shadow-lg shadow-red-600/30"
                     style={{ height: `${Math.min(100, (heightA / wallHeight) * 100)}%` }}
@@ -935,12 +1073,20 @@ export const SplitAnalysis: React.FC<SplitAnalysisProps> = ({
                   <span className="font-mono text-blue-400">{heightB.toFixed(1)}m</span>
                 </div>
                 <div className="h-44 bg-slate-900 rounded-2xl relative overflow-hidden border border-slate-800 p-2 flex flex-col justify-end">
-                  <div className="absolute top-[33.3%] left-0 right-0 border-b border-dashed border-slate-700/80 text-[9px] text-slate-500 pl-2">
-                    {isYouth ? '6.6m Split' : `10m ${pickLang(lang, 'Úsek', 'Split', 'Split')}`}
-                  </div>
-                  <div className="absolute top-[66.6%] left-0 right-0 border-b border-dashed border-slate-700/80 text-[9px] text-slate-500 pl-2">
-                    {isYouth ? '3.3m Split' : `5m ${pickLang(lang, 'Úsek', 'Split', 'Split')}`}
-                  </div>
+                  {compareUsesSingleMid ? (
+                    <div className="absolute top-[50%] left-0 right-0 border-b border-dashed border-slate-700/80 text-[9px] text-slate-500 pl-2">
+                      5m {pickLang(lang, 'Mezičas', 'Split', 'Split')}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="absolute top-[33.3%] left-0 right-0 border-b border-dashed border-slate-700/80 text-[9px] text-slate-500 pl-2">
+                        {isYouth ? '6.6m Split' : `10m ${pickLang(lang, 'Úsek', 'Split', 'Split')}`}
+                      </div>
+                      <div className="absolute top-[66.6%] left-0 right-0 border-b border-dashed border-slate-700/80 text-[9px] text-slate-500 pl-2">
+                        {isYouth ? '3.3m Split' : `5m ${pickLang(lang, 'Úsek', 'Split', 'Split')}`}
+                      </div>
+                    </>
+                  )}
                   <div
                     className="w-full bg-gradient-to-t from-blue-600 to-cyan-400 rounded-xl transition-all duration-75 relative flex items-center justify-center shadow-lg shadow-blue-600/30"
                     style={{ height: `${Math.min(100, (heightB / wallHeight) * 100)}%` }}
@@ -1024,6 +1170,159 @@ export const SplitAnalysis: React.FC<SplitAnalysisProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Synchronized Side-by-Side Real Video Comparison (whenever comparing recorded runs) */}
+          {(selectedRunObjA || selectedRunObjB) && (
+            <div className="bg-slate-950 rounded-3xl p-4 sm:p-5 text-white border border-slate-800 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800 text-xs">
+                <div className="flex items-center gap-2">
+                  <Video className="w-4 h-4 text-red-500" />
+                  <span className="font-bold text-sm">
+                    {pickLang(lang, 'Video srovnání vedle sebe', 'Side-by-Side Video Comparison', 'Direkter Video-Vergleich')}
+                  </span>
+                </div>
+                <span className="text-[11px] text-slate-400">
+                  {pickLang(lang, 'Synchronizovaný start od odrazu', 'Synchronized at lift-off', 'Synchronisiert ab Start')}
+                </span>
+              </div>
+
+              {sideVideoUrlA || sideVideoUrlB ? (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {/* Video A */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-xs font-bold">
+                        <span className="text-red-400 truncate">{labelA}</span>
+                        <span className="font-mono text-slate-300">{climberA.totalTime.toFixed(3)}s</span>
+                      </div>
+                      {sideVideoUrlA ? (
+                        <div className="relative aspect-video rounded-2xl overflow-hidden bg-black border border-red-500/40">
+                          <video
+                            ref={sideVideoRefA}
+                            src={sideVideoUrlA}
+                            playsInline
+                            muted
+                            onLoadedMetadata={() => {
+                              if (sideVideoRefA.current && startOffsetA > 0) {
+                                sideVideoRefA.current.currentTime = startOffsetA;
+                              }
+                            }}
+                            onEnded={() => setSideVideosPlaying(false)}
+                            className="w-full h-full object-contain"
+                          />
+                        </div>
+                      ) : (
+                        <div className="aspect-video rounded-2xl bg-slate-900 border border-dashed border-slate-800 flex items-center justify-center p-4 text-center text-xs text-slate-500">
+                          {pickLang(lang, 'Tento pokus nemá uložené video v zařízení.', 'No local video stored for this run.', 'Kein lokales Video für diesen Lauf.')}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Video B */}
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-xs font-bold">
+                        <span className="text-blue-400 truncate">{labelB}</span>
+                        <span className="font-mono text-slate-300">{climberB.totalTime.toFixed(3)}s</span>
+                      </div>
+                      {sideVideoUrlB ? (
+                        <div className="relative aspect-video rounded-2xl overflow-hidden bg-black border border-blue-500/40">
+                          <video
+                            ref={sideVideoRefB}
+                            src={sideVideoUrlB}
+                            playsInline
+                            muted
+                            onLoadedMetadata={() => {
+                              if (sideVideoRefB.current && startOffsetB > 0) {
+                                sideVideoRefB.current.currentTime = startOffsetB;
+                              }
+                            }}
+                            onEnded={() => setSideVideosPlaying(false)}
+                            className="w-full h-full object-contain"
+                          />
+                        </div>
+                      ) : (
+                        <div className="aspect-video rounded-2xl bg-slate-900 border border-dashed border-slate-800 flex items-center justify-center p-4 text-center text-xs text-slate-500">
+                          {selectedRunObjB
+                            ? pickLang(lang, 'Tento pokus nemá uložené video v zařízení.', 'No local video stored for this run.', 'Kein lokales Video für diesen Lauf.')
+                            : pickLang(lang, 'Vyberte druhý reálný pokus s videem pro srovnání.', 'Select a second recorded run with video to compare.', 'Zweiten Lauf mit Video zum Vergleich wählen.')}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Synchronized Video Controls */}
+                  <div className="pt-2 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={toggleSideVideosPlay}
+                        className="min-h-[44px] px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs font-bold flex items-center gap-1.5 transition-colors"
+                      >
+                        {sideVideosPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}
+                        <span>
+                          {sideVideosPlaying
+                            ? pickLang(lang, 'Pauza obou', 'Pause both', 'Beide pausieren')
+                            : pickLang(lang, 'Přehrát oba', 'Play both', 'Beide abspielen')}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={resetSideVideos}
+                        className="min-h-[44px] min-w-[44px] px-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-800 flex items-center justify-center"
+                        title={pickLang(lang, 'Vrátit obě videa na start', 'Reset both videos to start', 'Beide Videos auf Start')}
+                      >
+                        <RotateCcw className="w-4 h-4" />
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-xl border border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => stepSideVideosFrame(-1)}
+                        className="min-h-[36px] px-2.5 py-1 rounded-lg text-[11px] font-bold text-slate-200 hover:bg-slate-800 flex items-center gap-0.5"
+                      >
+                        <ChevronLeft className="w-3.5 h-3.5" />
+                        <span>-1</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => stepSideVideosFrame(1)}
+                        className="min-h-[36px] px-2.5 py-1 rounded-lg text-[11px] font-bold text-slate-200 hover:bg-slate-800 flex items-center gap-0.5"
+                      >
+                        <span>+1</span>
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-1 bg-slate-900 p-1 rounded-xl border border-slate-800">
+                      {[0.25, 0.5, 1.0].map((spd) => (
+                        <button
+                          key={spd}
+                          type="button"
+                          onClick={() => handleSideVideoSpeed(spd)}
+                          className={`min-h-[36px] px-2.5 py-1 rounded-lg text-[11px] font-bold ${
+                            sideVideoSpeed === spd ? 'bg-red-600 text-white' : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {spd}x
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="p-4 rounded-2xl bg-slate-900/70 border border-dashed border-slate-800 text-xs text-slate-400 text-center">
+                  {pickLang(
+                    lang,
+                    'Ani jeden ze zvolených pokusů nemá uložený videozáznam. Natočte pokusy přes AI Kameru nebo Časomíru se zapnutým záznamem videa.',
+                    'Neither selected run has a saved local video clip. Record climbs with video enabled in Timer to compare clips side-by-side.',
+                    'Keiner der ausgewählten Läufe hat ein lokales Video. Nimm Läufe mit Video im Timer auf.'
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Sector-by-Sector Split Comparison Cards */}
           <div className={`grid grid-cols-1 gap-3.5 ${compareUsesSingleMid ? 'md:grid-cols-2' : 'md:grid-cols-3'}`}>

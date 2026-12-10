@@ -14,8 +14,6 @@ import {
   Play,
   Trash2,
   TrendingUp,
-  Video,
-  Download,
   Headphones,
 } from 'lucide-react';
 import { playSplitChime, playFinishFanfare } from '../utils/audio';
@@ -35,10 +33,8 @@ import {
 import {
   deleteVideoFromVault,
   getVaultRunIds,
-  getVideoFromVault,
-  markVideoDownloadedInVault,
-  StoredPhoneVideo,
 } from '../utils/videoVault';
+import { VideoCoachModal } from './VideoCoachModal';
 
 interface TrainingRoutinesProps {
   lang?: Language;
@@ -410,7 +406,6 @@ export const TrainingRoutines: React.FC<TrainingRoutinesProps> = ({
   lang = 'cs',
   runs = [],
   currentCategory = 'adults_15m',
-  onSelectCategory,
   wallSegmentConfig = DEFAULT_WALL_SEGMENT_CONFIG,
   onSelectSegment,
   onLaunchSegmentTimer,
@@ -431,8 +426,6 @@ export const TrainingRoutines: React.FC<TrainingRoutinesProps> = ({
   // Vault video modal for quick segment coaching replay
   const [vaultRunIds, setVaultRunIds] = useState<Set<string>>(new Set());
   const [activeVideoRun, setActiveVideoRun] = useState<SpeedRun | null>(null);
-  const [vaultVideo, setVaultVideo] = useState<StoredPhoneVideo | null>(null);
-  const [vaultObjectUrl, setVaultObjectUrl] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Explosive drills state
@@ -444,7 +437,19 @@ export const TrainingRoutines: React.FC<TrainingRoutinesProps> = ({
   const [showAiModal, setShowAiModal] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [targetGoal, setTargetGoal] = useState('Sub 5.5s');
-  const [aiResult, setAiResult] = useState<string | null>(null);
+  const [aiResult, setAiResult] = useState<{
+    programTitle: string;
+    focusQuote?: string;
+    overview: string;
+    exercises: Array<{
+      name: string;
+      sets: string;
+      reps: string;
+      rest: string;
+      biomechanicalPurpose: string;
+      techniqueTip: string;
+    }>;
+  } | null>(null);
 
   const isYouthWall = currentCategory === 'youth_u15' || currentCategory === 'youth_u13';
   const presets = isYouthWall ? SEGMENTS_10M : SEGMENTS_15M;
@@ -454,32 +459,6 @@ export const TrainingRoutines: React.FC<TrainingRoutinesProps> = ({
   useEffect(() => {
     void getVaultRunIds().then((ids) => setVaultRunIds(ids));
   }, [runs]);
-
-  useEffect(() => {
-    let cancelled = false;
-    let createdUrl: string | null = null;
-    if (!activeVideoRun) {
-      setVaultVideo(null);
-      setVaultObjectUrl(null);
-      return;
-    }
-    void getVideoFromVault(activeVideoRun.id).then((entry) => {
-      if (cancelled) return;
-      setVaultVideo(entry);
-      if (entry?.blob) {
-        createdUrl = URL.createObjectURL(entry.blob);
-        setVaultObjectUrl(createdUrl);
-      } else {
-        setVaultObjectUrl(null);
-      }
-    });
-    return () => {
-      cancelled = true;
-      if (createdUrl) {
-        setTimeout(() => URL.revokeObjectURL(createdUrl!), 5000);
-      }
-    };
-  }, [activeVideoRun]);
 
   useEffect(() => {
     return () => {
@@ -665,53 +644,31 @@ export const TrainingRoutines: React.FC<TrainingRoutinesProps> = ({
           currentPb: idealStats.realPb ? `${idealStats.realPb.toFixed(2)}s` : '5.64s',
           focusArea: wallSegmentConfig.label || 'Start 0-5m',
           sessionsPerWeek: 3,
+          lang,
         }),
       });
       const data = await res.json();
       if (data.success && data.data) {
-        setAiResult(data.data.programTitle + ': ' + data.data.overview);
+        setAiResult({
+          programTitle: data.data.programTitle || pickLang(lang, 'Tréninkový plán', 'Training Plan', 'Trainingsplan'),
+          focusQuote: data.data.focusQuote,
+          overview: data.data.overview || '',
+          exercises: Array.isArray(data.data.exercises) ? data.data.exercises : [],
+        });
       }
     } catch {
-      setAiResult(
-        pickLang(
+      setAiResult({
+        programTitle: pickLang(lang, 'Cílený plán výbušnosti', 'Targeted Power Plan', 'Gezielter Schnellkraft-Plan'),
+        overview: pickLang(
           lang,
-          'Cílený plán výbušnosti: 3 tréninky týdně se zaměřením na reaktivní odraz z desky a náběh do dyna 9-12.',
-          'Targeted power plan: 3 sessions/week focusing on reactive start pad drive and transition into holds 9-12 dyno.',
-          'Gezielter Schnellkraft-Plan: 3 Einheiten/Woche mit Fokus auf Startpad-Antritt und Übergang in den 9-12-Dyno.'
-        )
-      );
+          '3 tréninky týdně se zaměřením na reaktivní odraz z desky a náběh do dyna 9-12.',
+          '3 sessions/week focusing on reactive start pad drive and transition into holds 9-12 dyno.',
+          '3 Einheiten/Woche mit Fokus auf Startpad-Antritt und Übergang in den 9-12-Dyno.'
+        ),
+        exercises: [],
+      });
     } finally {
       setIsGenerating(false);
-    }
-  };
-
-  const handleDownloadSegmentVideo = async () => {
-    if (!activeVideoRun) return;
-    if (vaultVideo?.blob) {
-      const url = URL.createObjectURL(vaultVideo.blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = vaultVideo.filename;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => {
-        if (a.parentNode) a.parentNode.removeChild(a);
-      }, 1500);
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
-      void markVideoDownloadedInVault(activeVideoRun.id);
-      return;
-    }
-    if (activeVideoRun.videoUrl) {
-      const a = document.createElement('a');
-      a.href = activeVideoRun.videoUrl;
-      a.download = `fifteen_${activeVideoRun.segmentId || 'climb'}_${activeVideoRun.totalTime.toFixed(3)}s.webm`;
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      setTimeout(() => {
-        if (a.parentNode) a.parentNode.removeChild(a);
-      }, 1500);
     }
   };
 
@@ -734,13 +691,13 @@ export const TrainingRoutines: React.FC<TrainingRoutinesProps> = ({
             <Flame className="w-5 h-5 text-red-600 shrink-0" />
             <span>{pickLang(lang, 'Trénink Fifteen', 'Fifteen Training', 'Fifteen Training')}</span>
           </h1>
-          <p className="text-xs text-slate-500 mt-0.5">
+          <p className="hidden sm:block text-xs text-slate-500 mt-0.5">
             {activeSubTab === 'segments'
               ? pickLang(
                   lang,
-                  `Úseky na ${isYouthWall ? '10m' : '15m'} stěně · v kameře kalibrujete jen spodní a horní čáru`,
-                  `Segments on ${isYouthWall ? '10m' : '15m'} wall · calibrate only bottom and top line in camera`,
-                  `Abschnitte an der ${isYouthWall ? '10m' : '15m'}-Wand · nur untere & obere Linie kalibrieren`
+                  `Úseky na ${isYouthWall ? '10m' : '15m'} stěně · spodní a horní čára`,
+                  `Segments on ${isYouthWall ? '10m' : '15m'} wall · bottom & top line`,
+                  `Abschnitte an der ${isYouthWall ? '10m' : '15m'}-Wand`
                 )
               : pickLang(
                   lang,
@@ -798,45 +755,25 @@ export const TrainingRoutines: React.FC<TrainingRoutinesProps> = ({
       {/* ================================================================= */}
       {activeSubTab === 'segments' && (
         <div className="space-y-4">
-          {/* Category Switcher (15m vs 10m) & Active Segment Summary */}
-          <div className="p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                {([
-                  {
-                    id: 'adults_15m',
-                    label: pickLang(lang, '15m Dospělí', '15m Adults', '15m Erw.'),
-                  },
-                  { id: 'youth_u15', label: '10m U15' },
-                  { id: 'youth_u13', label: '10m U13' },
-                ] as const).map((cat) => (
-                  <button
-                    key={cat.id}
-                    type="button"
-                    onClick={() => onSelectCategory?.(cat.id)}
-                    className={`min-h-[44px] px-3 rounded-xl text-xs font-bold transition-colors border ${
-                      currentCategory === cat.id
-                        ? 'bg-slate-950 dark:bg-white text-white dark:text-slate-950 border-slate-950 dark:border-white'
-                        : 'bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-800'
-                    }`}
-                  >
-                    {cat.label}
-                  </button>
-                ))}
-              </div>
+          {/* Active Segment Header & Segment Preset Selector Grid */}
+          <div className="p-3.5 sm:p-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-slate-500">
+                {pickLang(lang, 'Vyber úsek', 'Select segment', 'Abschnitt wählen')} ({currentCategory === 'adults_15m' ? '15m' : currentCategory === 'youth_u15' ? '10m U15' : '10m U13'})
+              </span>
 
-              <div className="text-right">
-                <span className="text-[11px] font-bold text-slate-500 block">
-                  {pickLang(lang, 'Rekord zvoleného režimu', 'Best in selected mode', 'Rekord im Modus')}
+              <div className="flex items-center gap-1.5">
+                <span className="text-[11px] font-bold text-slate-500">
+                  {pickLang(lang, 'Rekord:', 'Best:', 'Rekord:')}
                 </span>
-                <span className="text-lg font-mono font-black text-red-600 dark:text-red-400 tabular-nums">
+                <span className="text-base font-mono font-black text-red-600 dark:text-red-400 tabular-nums">
                   {bestForSelectedSegment !== null ? `${bestForSelectedSegment.toFixed(3)}s` : '—'}
                 </span>
               </div>
             </div>
 
             {/* Segment Preset Selector Grid */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
               {presets.map((preset) => {
                 const isSelected = wallSegmentConfig.segmentId === preset.segmentId;
                 const triggerToShow =
@@ -849,24 +786,24 @@ export const TrainingRoutines: React.FC<TrainingRoutinesProps> = ({
                     key={preset.segmentId}
                     type="button"
                     onClick={() => handleChoosePreset(preset)}
-                    className={`min-h-[82px] p-3.5 rounded-2xl border text-left transition-all flex flex-col justify-between gap-1.5 ${
+                    className={`min-h-[68px] p-3 rounded-2xl border text-left transition-all flex flex-col justify-between gap-1 ${
                       isSelected
                         ? 'bg-red-50/70 dark:bg-red-950/35 border-red-500 ring-1 ring-red-500/40'
                         : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 hover:border-slate-400 dark:hover:border-slate-600'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-2 w-full">
-                      <div>
+                    <div className="flex items-start justify-between gap-1.5 w-full">
+                      <div className="min-w-0">
                         <span className="text-xs font-black text-slate-950 dark:text-white block leading-snug">
                           {preset.shortTitle[lang]}
                         </span>
-                        <span className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 block leading-snug">
+                        <span className="hidden sm:block text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-snug">
                           {preset.description[lang]}
                         </span>
                       </div>
                       {isSelected && (
-                        <span className="w-5 h-5 rounded-full bg-red-600 text-white flex items-center justify-center shrink-0">
-                          <Check className="w-3.5 h-3.5" />
+                        <span className="w-4 h-4 rounded-full bg-red-600 text-white flex items-center justify-center shrink-0">
+                          <Check className="w-3 h-3" />
                         </span>
                       )}
                     </div>
@@ -953,21 +890,21 @@ export const TrainingRoutines: React.FC<TrainingRoutinesProps> = ({
               type="button"
               onClick={handleToggleHeadphoneStart}
               aria-pressed={Boolean(wallSegmentConfig.headphoneStart)}
-              className={`w-full min-h-[52px] p-3.5 rounded-2xl border text-left flex items-center justify-between gap-3 transition-all ${
+              className={`w-full min-h-[48px] p-3 rounded-2xl border text-left flex items-center justify-between gap-3 transition-all ${
                 wallSegmentConfig.headphoneStart
                   ? 'bg-emerald-50 dark:bg-emerald-950/35 border-emerald-500 ring-1 ring-emerald-500/30 text-slate-950 dark:text-white'
                   : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
               }`}
             >
-              <div className="flex items-center gap-3 min-w-0">
+              <div className="flex items-center gap-2.5 min-w-0">
                 <div
-                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                  className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
                     wallSegmentConfig.headphoneStart
                       ? 'bg-emerald-600 text-white'
                       : 'bg-slate-200 dark:bg-slate-800 text-slate-500'
                   }`}
                 >
-                  <Headphones className="w-5 h-5" />
+                  <Headphones className="w-4 h-4" />
                 </div>
                 <div className="min-w-0">
                   <div className="text-xs sm:text-sm font-black leading-snug">
@@ -978,12 +915,12 @@ export const TrainingRoutines: React.FC<TrainingRoutinesProps> = ({
                       'Start per Klick am Kopfhörer'
                     )}
                   </div>
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
+                  <div className="hidden sm:block text-[11px] text-slate-500 dark:text-slate-400 leading-snug">
                     {pickLang(
                       lang,
                       '1× klepnutí na sluchátko spustí přípravu a odpočet (nebo aktivuje letmý start)',
                       '1 earbud tap triggers walk-in delay & start countdown (or arms flying trigger)',
-                      '1× Tippen am Kopfhörer startet Vorlauf & Countdown (bzw. schaltet Linien-Trigger scharf)'
+                      '1× Tippen am Kopfhörer startet Vorlauf & Countdown'
                     )}
                   </div>
                 </div>
@@ -1357,60 +1294,17 @@ export const TrainingRoutines: React.FC<TrainingRoutinesProps> = ({
       )}
 
       {/* Video Coaching Modal for Segment Attempts */}
-      {activeVideoRun && (vaultObjectUrl || activeVideoRun.videoUrl) && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4">
-          <div className="bg-slate-950 border border-slate-800 rounded-3xl max-w-lg w-full p-4 sm:p-5 text-white space-y-3.5 shadow-2xl">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-800">
-              <div className="flex items-center gap-2">
-                <Video className="w-4 h-4 text-red-500" />
-                <span className="font-bold text-sm tabular-nums">
-                  {activeVideoRun.totalTime.toFixed(3)}s · {activeVideoRun.segmentLabel || pickLang(lang, 'Úsek', 'Segment', 'Abschnitt')}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setActiveVideoRun(null)}
-                className="min-h-[40px] min-w-[40px] rounded-full flex items-center justify-center text-slate-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="relative aspect-video rounded-2xl overflow-hidden bg-black border border-slate-800">
-              <video
-                src={vaultObjectUrl || activeVideoRun.videoUrl}
-                controls
-                autoPlay
-                playsInline
-                className="w-full h-full object-contain"
-              />
-            </div>
-
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => void handleDownloadSegmentVideo()}
-                className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center gap-1.5"
-              >
-                <Download className="w-4 h-4" />
-                <span>{pickLang(lang, 'Uložit do telefonu', 'Save to phone', 'Auf Handy speichern')}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveVideoRun(null)}
-                className="min-h-[44px] px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
-              >
-                {pickLang(lang, 'Zavřít', 'Close', 'Schließen')}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      <VideoCoachModal
+        run={activeVideoRun}
+        lang={lang}
+        onClose={() => setActiveVideoRun(null)}
+        onOpenAnalysis={onOpenAnalysis}
+      />
 
       {/* AI Modal */}
       {showAiModal && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4">
-          <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-md w-full p-5 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-3">
+          <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-lg w-full max-h-[88vh] overflow-y-auto p-5 border border-slate-200 dark:border-slate-800 shadow-2xl space-y-3">
             <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-slate-800">
               <span className="font-display font-black text-base text-slate-950 dark:text-white flex items-center gap-1.5">
                 <Sparkles className="w-4 h-4 text-red-600" />
@@ -1427,33 +1321,83 @@ export const TrainingRoutines: React.FC<TrainingRoutinesProps> = ({
               </button>
             </div>
 
-            <div className="space-y-2 text-xs">
-              <div className="flex items-center justify-between">
+            <div className="space-y-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-slate-700 dark:text-slate-300">
                   {pickLang(lang, 'Cílový čas:', 'Target time:', 'Zielzeit:')}
                 </span>
-                <select
-                  value={targetGoal}
-                  onChange={(e) => setTargetGoal(e.target.value)}
-                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-bold"
-                >
-                  <option value="Sub 6.0s">Sub 6.0s</option>
-                  <option value="Sub 5.5s">Sub 5.5s</option>
-                  <option value="Sub 5.0s">
-                    {pickLang(lang, 'Sub 5.0s (Světová špička)', 'Sub 5.0s (World class)', 'Sub 5.0s (Weltklasse)')}
-                  </option>
-                </select>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={targetGoal}
+                    onChange={(e) => setTargetGoal(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 font-bold"
+                  >
+                    <option value="Sub 6.0s">Sub 6.0s</option>
+                    <option value="Sub 5.5s">Sub 5.5s</option>
+                    <option value="Sub 5.0s">
+                      {pickLang(lang, 'Sub 5.0s (Světová špička)', 'Sub 5.0s (World class)', 'Sub 5.0s (Weltklasse)')}
+                    </option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerateAiPlan()}
+                    disabled={isGenerating}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-800 text-white font-bold hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {pickLang(lang, 'Obnovit', 'Refresh', 'Neu laden')}
+                  </button>
+                </div>
               </div>
 
               {isGenerating ? (
-                <div className="p-4 text-center text-slate-500 flex items-center justify-center gap-2">
+                <div className="p-6 text-center text-slate-500 flex items-center justify-center gap-2">
                   <Loader2 className="w-4 h-4 animate-spin text-red-600" />
                   <span>{pickLang(lang, 'Sestavuji doporučení...', 'Generating recommendation...', 'Erstelle Empfehlung...')}</span>
                 </div>
               ) : (
                 aiResult && (
-                  <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800 leading-relaxed text-slate-700 dark:text-slate-300">
-                    {aiResult}
+                  <div className="space-y-2.5">
+                    <div className="p-3.5 bg-slate-50 dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 space-y-1.5">
+                      <h3 className="font-black text-sm text-slate-950 dark:text-white">
+                        {aiResult.programTitle}
+                      </h3>
+                      {aiResult.focusQuote && (
+                        <p className="text-[11px] font-bold text-red-600 dark:text-red-400">
+                          “{aiResult.focusQuote}”
+                        </p>
+                      )}
+                      <p className="leading-relaxed text-slate-700 dark:text-slate-300">
+                        {aiResult.overview}
+                      </p>
+                    </div>
+
+                    {aiResult.exercises.length > 0 && (
+                      <div className="space-y-2">
+                        {aiResult.exercises.map((ex, idx) => (
+                          <div
+                            key={`${ex.name}-${idx}`}
+                            className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="font-black text-slate-900 dark:text-white">
+                                {idx + 1}. {ex.name}
+                              </span>
+                              <span className="font-mono text-[11px] font-bold text-emerald-600 dark:text-emerald-400 tabular-nums">
+                                {ex.sets} × {ex.reps} · {pickLang(lang, 'Pauza', 'Rest', 'Pause')} {ex.rest}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                              {ex.biomechanicalPurpose}
+                            </p>
+                            {ex.techniqueTip && (
+                              <p className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                                {pickLang(lang, 'Tip:', 'Tip:', 'Tipp:')} {ex.techniqueTip}
+                              </p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )
               )}

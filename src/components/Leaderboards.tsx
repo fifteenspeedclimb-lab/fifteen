@@ -14,11 +14,13 @@ import {
   User,
   Zap,
   Clock,
-  AlertTriangle
+  AlertTriangle,
+  X
 } from 'lucide-react';
 import { getUserProfile, getStoredRuns, saveRun, deleteRun, clearDemoRuns, clearAllRuns, getBestTimeForCategory, isFullClimbRun, UserProfile } from '../utils/storage';
 import { Language, TRANSLATIONS, pickLang } from '../utils/i18n';
 import { RouteCategory, SpeedRun } from '../types/climbing';
+import { CalendarEventComposer, getLocalTodayKey } from './CalendarEventComposer';
 
 interface LeaderboardEntry {
   id: string;
@@ -38,20 +40,22 @@ interface LeaderboardEntry {
   isUser?: boolean;
 }
 
-const GLOBAL_IFSC_RECORDS: LeaderboardEntry[] = [
+const CUSTOM_LEADERBOARD_STORAGE_KEY = 'fifteen_custom_leaderboard_v1';
+
+const getGlobalIfscRecords = (lang: Language): LeaderboardEntry[] => [
   {
     id: 'rec-1',
     rank: 1,
     climberName: 'Sam Watson',
-    country: 'Spojené státy americké',
+    country: pickLang(lang, 'Spojené státy americké', 'United States', 'Vereinigte Staaten'),
     countryCode: 'USA',
     flagEmoji: '🇺🇸',
     gender: 'men',
     category: 'adults_15m',
     totalTime: 4.74,
     splits: { split1: 1.46, split2: 1.62, split3: 1.66 },
-    gym: 'Le Bourget Climbing Venue (Paříž)',
-    event: 'Olympijské hry Paříž – Světový rekord (WR)',
+    gym: pickLang(lang, 'Le Bourget Climbing Venue (Paříž)', 'Le Bourget Climbing Venue (Paris)', 'Le Bourget Kletterzentrum (Paris)'),
+    event: pickLang(lang, 'Olympijské hry Paříž – Světový rekord (WR)', 'Paris Olympics – World Record (WR)', 'Olympia Paris – Weltrekord (WR)'),
     date: '2024-08-08',
     isVerified: true,
   },
@@ -59,15 +63,15 @@ const GLOBAL_IFSC_RECORDS: LeaderboardEntry[] = [
     id: 'rec-2',
     rank: 2,
     climberName: 'Veddriq Leonardo',
-    country: 'Indonésie',
+    country: pickLang(lang, 'Indonésie', 'Indonesia', 'Indonesien'),
     countryCode: 'INA',
     flagEmoji: '🇮🇩',
     gender: 'men',
     category: 'adults_15m',
     totalTime: 4.75,
     splits: { split1: 1.48, split2: 1.61, split3: 1.66 },
-    gym: 'Le Bourget Climbing Venue (Paříž)',
-    event: 'Olympijské finále (Zlato)',
+    gym: pickLang(lang, 'Le Bourget Climbing Venue (Paříž)', 'Le Bourget Climbing Venue (Paris)', 'Le Bourget Kletterzentrum (Paris)'),
+    event: pickLang(lang, 'Olympijské finále (Zlato)', 'Olympic Final (Gold)', 'Olympia-Finale (Gold)'),
     date: '2024-08-08',
     isVerified: true,
   },
@@ -75,15 +79,15 @@ const GLOBAL_IFSC_RECORDS: LeaderboardEntry[] = [
     id: 'rec-3',
     rank: 3,
     climberName: 'Wu Peng',
-    country: 'Čína',
+    country: pickLang(lang, 'Čína', 'China', 'China'),
     countryCode: 'CHN',
     flagEmoji: '🇨🇳',
     gender: 'men',
     category: 'adults_15m',
     totalTime: 4.77,
     splits: { split1: 1.49, split2: 1.62, split3: 1.66 },
-    gym: 'Le Bourget Climbing Venue (Paříž)',
-    event: 'Olympijské finále (Stříbro)',
+    gym: pickLang(lang, 'Le Bourget Climbing Venue (Paříž)', 'Le Bourget Climbing Venue (Paris)', 'Le Bourget Kletterzentrum (Paris)'),
+    event: pickLang(lang, 'Olympijské finále (Stříbro)', 'Olympic Final (Silver)', 'Olympia-Finale (Silber)'),
     date: '2024-08-08',
     isVerified: true,
   },
@@ -91,15 +95,15 @@ const GLOBAL_IFSC_RECORDS: LeaderboardEntry[] = [
     id: 'rec-4',
     rank: 4,
     climberName: 'Matteo Zurloni',
-    country: 'Itálie',
+    country: pickLang(lang, 'Itálie', 'Italy', 'Italien'),
     countryCode: 'ITA',
     flagEmoji: '🇮🇹',
     gender: 'men',
     category: 'adults_15m',
     totalTime: 4.95,
     splits: { split1: 1.55, split2: 1.69, split3: 1.71 },
-    gym: 'Wujiang IFSC World Cup (Čína)',
-    event: 'Evropský rekord',
+    gym: pickLang(lang, 'Wujiang IFSC World Cup (Čína)', 'Wujiang IFSC World Cup (China)', 'Wujiang IFSC World Cup (China)'),
+    event: pickLang(lang, 'Evropský rekord', 'European Record', 'Europarekord'),
     date: '2024-04-14',
     isVerified: true,
   },
@@ -107,15 +111,15 @@ const GLOBAL_IFSC_RECORDS: LeaderboardEntry[] = [
     id: 'rec-6',
     rank: 5,
     climberName: 'Jan Kříž',
-    country: 'Česká republika',
+    country: pickLang(lang, 'Česká republika', 'Czech Republic', 'Tschechien'),
     countryCode: 'CZE',
     flagEmoji: '🇨🇿',
     gender: 'men',
     category: 'adults_15m',
     totalTime: 5.48,
     splits: { split1: 1.72, split2: 1.88, split3: 1.88 },
-    gym: 'Big Wall Praha (15m)',
-    event: 'Mistrovství ČR v rychlosti',
+    gym: pickLang(lang, 'Big Wall Praha (15m)', 'Big Wall Prague (15m)', 'Big Wall Prag (15m)'),
+    event: pickLang(lang, 'Mistrovství ČR v rychlosti', 'Czech Speed Championship', 'Tschechische Meisterschaft'),
     date: '2025-06-12',
     isVerified: true,
   },
@@ -123,7 +127,7 @@ const GLOBAL_IFSC_RECORDS: LeaderboardEntry[] = [
     id: 'rec-7',
     rank: 6,
     climberName: 'Julian David',
-    country: 'Nový Zéland',
+    country: pickLang(lang, 'Nový Zéland', 'New Zealand', 'Neuseeland'),
     countryCode: 'NZL',
     flagEmoji: '🇳🇿',
     gender: 'men',
@@ -131,7 +135,7 @@ const GLOBAL_IFSC_RECORDS: LeaderboardEntry[] = [
     totalTime: 5.20,
     splits: { split1: 1.63, split2: 1.78, split3: 1.79 },
     gym: 'Salt Lake City IFSC World Cup (USA)',
-    event: 'Oceánský rekord',
+    event: pickLang(lang, 'Oceánský rekord', 'Oceanic Record', 'Ozeanien-Rekord'),
     date: '2024-05-18',
     isVerified: true,
   },
@@ -140,15 +144,15 @@ const GLOBAL_IFSC_RECORDS: LeaderboardEntry[] = [
     id: 'rec-w1',
     rank: 1,
     climberName: 'Aleksandra Mirosław',
-    country: 'Polsko',
+    country: pickLang(lang, 'Polsko', 'Poland', 'Polen'),
     countryCode: 'POL',
     flagEmoji: '🇵🇱',
     gender: 'women',
     category: 'adults_15m',
     totalTime: 6.06,
     splits: { split1: 1.95, split2: 2.12, split3: 1.99 },
-    gym: 'Le Bourget Climbing Venue (Paříž)',
-    event: 'Světový rekord ženy (WR)',
+    gym: pickLang(lang, 'Le Bourget Climbing Venue (Paříž)', 'Le Bourget Climbing Venue (Paris)', 'Le Bourget Kletterzentrum (Paris)'),
+    event: pickLang(lang, 'Světový rekord ženy (WR)', 'Women World Record (WR)', 'Damen-Weltrekord (WR)'),
     date: '2024-08-05',
     isVerified: true,
   },
@@ -156,15 +160,15 @@ const GLOBAL_IFSC_RECORDS: LeaderboardEntry[] = [
     id: 'rec-w2',
     rank: 2,
     climberName: 'Deng Lijuan',
-    country: 'Čína',
+    country: pickLang(lang, 'Čína', 'China', 'China'),
     countryCode: 'CHN',
     flagEmoji: '🇨🇳',
     gender: 'women',
     category: 'adults_15m',
     totalTime: 6.18,
     splits: { split1: 2.01, split2: 2.14, split3: 2.03 },
-    gym: 'Olympijské finále Paříž',
-    event: 'Olympijské stříbro',
+    gym: pickLang(lang, 'Olympijské finále Paříž', 'Olympic Final Paris', 'Olympia-Finale Paris'),
+    event: pickLang(lang, 'Olympijské stříbro', 'Olympic Silver', 'Olympia-Silber'),
     date: '2024-08-08',
     isVerified: true,
   },
@@ -172,7 +176,7 @@ const GLOBAL_IFSC_RECORDS: LeaderboardEntry[] = [
     id: 'rec-w3',
     rank: 3,
     climberName: 'Emma Hunt',
-    country: 'Spojené státy americké',
+    country: pickLang(lang, 'Spojené státy americké', 'United States', 'Vereinigte Staaten'),
     countryCode: 'USA',
     flagEmoji: '🇺🇸',
     gender: 'women',
@@ -180,24 +184,24 @@ const GLOBAL_IFSC_RECORDS: LeaderboardEntry[] = [
     totalTime: 6.36,
     splits: { split1: 2.04, split2: 2.18, split3: 2.14 },
     gym: 'Salt Lake City IFSC World Cup (USA)',
-    event: 'Pan-americký rekord',
+    event: pickLang(lang, 'Pan-americký rekord', 'Pan-American Record', 'Panamerika-Rekord'),
     date: '2024-05-19',
     isVerified: true,
   },
-  // Youth U15
+  // Youth U15 (10m route, single 5m split)
   {
     id: 'rec-u15-1',
     rank: 1,
     climberName: 'Lucas Zhang',
-    country: 'Čína',
+    country: pickLang(lang, 'Čína', 'China', 'China'),
     countryCode: 'CHN',
     flagEmoji: '🇨🇳',
     gender: 'men',
     category: 'youth_u15',
-    totalTime: 3.82,
-    splits: { split1: 1.25, split2: 1.28, split3: 1.29 },
-    gym: 'Wujiang IFSC World Cup (Čína)',
-    event: 'Světový juniorský pohár U15 (10m)',
+    totalTime: 6.18,
+    splits: { split1: 3.02, split2: 0, split3: 3.16 },
+    gym: pickLang(lang, 'Wujiang IFSC Youth Cup (Čína)', 'Wujiang IFSC Youth Cup (China)', 'Wujiang IFSC Jugendcup (China)'),
+    event: pickLang(lang, 'Mládežnický rekord U15 (10m)', 'Youth U15 Record (10m)', 'Jugend-Rekord U15 (10m)'),
     date: '2025-07-12',
     isVerified: true,
   },
@@ -205,33 +209,65 @@ const GLOBAL_IFSC_RECORDS: LeaderboardEntry[] = [
     id: 'rec-u15-2',
     rank: 2,
     climberName: 'Matyáš Král',
-    country: 'Česká republika',
+    country: pickLang(lang, 'Česká republika', 'Czech Republic', 'Tschechien'),
     countryCode: 'CZE',
     flagEmoji: '🇨🇿',
     gender: 'men',
     category: 'youth_u15',
-    totalTime: 4.15,
-    splits: { split1: 1.34, split2: 1.40, split3: 1.41 },
-    gym: 'Big Wall Praha',
-    event: 'Český pohár mládeže U15',
+    totalTime: 6.32,
+    splits: { split1: 3.10, split2: 0, split3: 3.22 },
+    gym: pickLang(lang, 'Big Wall Praha (10m)', 'Big Wall Prague (10m)', 'Big Wall Prag (10m)'),
+    event: pickLang(lang, 'Český pohár mládeže U15', 'Czech Youth Cup U15', 'Tschechischer Jugendcup U15'),
     date: '2026-05-14',
     isVerified: true,
   },
-  // Youth U13
+  {
+    id: 'rec-u15-w1',
+    rank: 1,
+    climberName: 'Mei Takahashi',
+    country: pickLang(lang, 'Japonsko', 'Japan', 'Japan'),
+    countryCode: 'JPN',
+    flagEmoji: '🇯🇵',
+    gender: 'women',
+    category: 'youth_u15',
+    totalTime: 6.95,
+    splits: { split1: 3.40, split2: 0, split3: 3.55 },
+    gym: pickLang(lang, 'Morioka Speed Center (Japonsko)', 'Morioka Speed Center (Japan)', 'Morioka Speed Center (Japan)'),
+    event: pickLang(lang, 'Mládežnický rekord U15 dívky (10m)', 'Youth U15 Girls Record (10m)', 'Jugend-Rekord U15 Mädchen (10m)'),
+    date: '2025-09-04',
+    isVerified: true,
+  },
+  // Youth U13 (10m route, single 5m split)
   {
     id: 'rec-u13-1',
     rank: 1,
     climberName: 'Jakub Sýkora',
-    country: 'Česká republika',
+    country: pickLang(lang, 'Česká republika', 'Czech Republic', 'Tschechien'),
     countryCode: 'CZE',
     flagEmoji: '🇨🇿',
     gender: 'men',
     category: 'youth_u13',
-    totalTime: 4.88,
-    splits: { split1: 1.58, split2: 1.65, split3: 1.65 },
-    gym: 'HUDY Lezecká Stěna Brno',
-    event: 'Moravia Speed Kids U13 (10m)',
+    totalTime: 7.45,
+    splits: { split1: 3.65, split2: 0, split3: 3.80 },
+    gym: pickLang(lang, 'HUDY Lezecká Stěna Brno (10m)', 'HUDY Climbing Wall Brno (10m)', 'HUDY Kletterwand Brünn (10m)'),
+    event: pickLang(lang, 'Rekord U13 chlapci (10m)', 'U13 Boys Record (10m)', 'U13 Jungen-Rekord (10m)'),
     date: '2026-09-19',
+    isVerified: true,
+  },
+  {
+    id: 'rec-u13-w1',
+    rank: 1,
+    climberName: 'Klara Novakova',
+    country: pickLang(lang, 'Česká republika', 'Czech Republic', 'Tschechien'),
+    countryCode: 'CZE',
+    flagEmoji: '🇨🇿',
+    gender: 'women',
+    category: 'youth_u13',
+    totalTime: 7.90,
+    splits: { split1: 3.88, split2: 0, split3: 4.02 },
+    gym: pickLang(lang, 'SmíchOFF Praha (10m)', 'SmichOFF Prague (10m)', 'SmíchOFF Prag (10m)'),
+    event: pickLang(lang, 'Rekord U13 dívky (10m)', 'U13 Girls Record (10m)', 'U13 Mädchen-Rekord (10m)'),
+    date: '2026-09-20',
     isVerified: true,
   },
 ];
@@ -279,7 +315,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
   const t = TRANSLATIONS[lang];
   const userRuns = propRuns || getStoredRuns();
 
-  const [activeMainTab, setActiveMainTab] = useState<'leaderboard' | 'history'>('history');
+  const [activeMainTab, setActiveMainTab] = useState<'leaderboard' | 'history'>('leaderboard');
   const [genderFilter, setGenderFilter] = useState<'men' | 'women'>('men');
   const [categoryFilter, setCategoryFilter] = useState<'all' | RouteCategory>(currentCategory);
   const [venueFilter, setVenueFilter] = useState<string>('all');
@@ -313,14 +349,27 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
   const [calendarYear, setCalendarYear] = useState<number>(initialCalendarDate.year);
   const [calendarMonth, setCalendarMonth] = useState<number>(initialCalendarDate.month); // 0-11
   const [selectedCalendarDate, setSelectedCalendarDate] = useState<string | null>(null);
+  const [showCalendarEventForm, setShowCalendarEventForm] = useState<boolean>(false);
+  const [eventDraftDate, setEventDraftDate] = useState<string>(() => getLocalTodayKey());
+  const [calendarSaveBanner, setCalendarSaveBanner] = useState<string | null>(null);
 
   // Submission Form State
   const [subName, setSubName] = useState<string>(profile.name);
   const [subTime, setSubTime] = useState<string>('');
   const [subGym, setSubGym] = useState<string>(profile.homeGym || 'Big Wall Praha (15m)');
-  const [subEvent, setSubEvent] = useState<string>('Oficiální tréninkový výlez Fifteen');
+  const [subEvent, setSubEvent] = useState<string>(() =>
+    pickLang(lang, 'Oficiální tréninkový výlez Fifteen', 'Official Fifteen Training Run', 'Offizieller Fifteen-Trainingslauf')
+  );
   const [subCategory, setSubCategory] = useState<RouteCategory>(currentCategory);
-  const [customSubmittedEntries, setCustomSubmittedEntries] = useState<LeaderboardEntry[]>([]);
+  const [customSubmittedEntries, setCustomSubmittedEntries] = useState<LeaderboardEntry[]>(() => {
+    if (typeof window === 'undefined') return [];
+    try {
+      const raw = localStorage.getItem(CUSTOM_LEADERBOARD_STORAGE_KEY);
+      return raw ? JSON.parse(raw) : [];
+    } catch {
+      return [];
+    }
+  });
 
   useEffect(() => {
     setSubCategory(currentCategory);
@@ -358,7 +407,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
 
   // Filtered leaderboard entries including dynamic user entry
   const filteredEntries = useMemo(() => {
-    const baseList = [...GLOBAL_IFSC_RECORDS, ...customSubmittedEntries];
+    const baseList = [...getGlobalIfscRecords(lang), ...customSubmittedEntries];
     if (dynamicUserEntry) {
       baseList.push(dynamicUserEntry);
     }
@@ -368,7 +417,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
       .filter((e) => (categoryFilter === 'all' ? true : e.category === categoryFilter))
       .filter((e) => (venueFilter === 'all' ? true : e.gym.toLowerCase().includes(venueFilter.toLowerCase())))
       .sort((a, b) => a.totalTime - b.totalTime);
-  }, [genderFilter, categoryFilter, venueFilter, customSubmittedEntries, dynamicUserEntry]);
+  }, [genderFilter, categoryFilter, venueFilter, customSubmittedEntries, dynamicUserEntry, lang]);
 
   // Calendar days computation for active calendarYear & calendarMonth (scoped to historyRuns)
   const calendarData = useMemo(() => {
@@ -537,6 +586,21 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
     setSelectedCalendarDate(null);
   };
 
+  const openCalendarEventForm = (dateKey?: string) => {
+    const targetDate = dateKey || selectedCalendarDate || getLocalTodayKey();
+    setEventDraftDate(targetDate);
+    setSelectedCalendarDate(targetDate);
+    const [yStr, mStr] = targetDate.split('-');
+    const y = Number(yStr);
+    const m = Number(mStr) - 1;
+    if (!isNaN(y) && !isNaN(m) && m >= 0 && m <= 11) {
+      setCalendarYear(y);
+      setCalendarMonth(m);
+    }
+    setCalendarSaveBanner(null);
+    setShowCalendarEventForm(true);
+  };
+
   // Run deletion
   const handleDeleteSingleRun = (runId: string) => {
     deleteRun(runId);
@@ -572,6 +636,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
     const timeNum = parseFloat(subTime);
     if (isNaN(timeNum) || timeNum <= 0) return;
 
+    const isSubYouth = subCategory === 'youth_u15' || subCategory === 'youth_u13';
     const newEntry: LeaderboardEntry = {
       id: 'sub-' + Date.now(),
       rank: 0,
@@ -582,11 +647,17 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
       gender: profile.gender,
       category: subCategory,
       totalTime: timeNum,
-      splits: {
-        split1: parseFloat((timeNum * 0.31).toFixed(2)),
-        split2: parseFloat((timeNum * 0.35).toFixed(2)),
-        split3: parseFloat((timeNum * 0.34).toFixed(2)),
-      },
+      splits: isSubYouth
+        ? {
+            split1: parseFloat((timeNum * 0.49).toFixed(2)),
+            split2: 0,
+            split3: parseFloat((timeNum * 0.51).toFixed(2)),
+          }
+        : {
+            split1: parseFloat((timeNum * 0.31).toFixed(2)),
+            split2: parseFloat((timeNum * 0.35).toFixed(2)),
+            split3: parseFloat((timeNum * 0.34).toFixed(2)),
+          },
       gym: subGym,
       event: subEvent,
       date: new Date().toISOString().split('T')[0],
@@ -594,7 +665,15 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
       isUser: true,
     };
 
-    setCustomSubmittedEntries((prev) => [newEntry, ...prev]);
+    setCustomSubmittedEntries((prev) => {
+      const next = [newEntry, ...prev];
+      try {
+        localStorage.setItem(CUSTOM_LEADERBOARD_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore storage quota
+      }
+      return next;
+    });
 
     const currentCategoryBest = getBestTimeForCategory(userRuns, profile.id, subCategory);
     const newRun: SpeedRun = {
@@ -694,17 +773,6 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
 
           <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800">
             <button
-              onClick={() => setActiveMainTab('history')}
-              className={`min-h-[38px] px-3.5 py-1.5 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 ${
-                activeMainTab === 'history'
-                  ? 'bg-white dark:bg-slate-800 text-slate-950 dark:text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
-              }`}
-            >
-              <CalendarIcon className="w-4 h-4 text-red-600" />
-              <span>{pickLang(lang, 'Kalendář & Grafy', 'Calendar & Progress', 'Kalender & Verlauf')}</span>
-            </button>
-            <button
               onClick={() => setActiveMainTab('leaderboard')}
               className={`min-h-[38px] px-3.5 py-1.5 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 ${
                 activeMainTab === 'leaderboard'
@@ -714,6 +782,17 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
             >
               <Trophy className="w-4 h-4 text-amber-500" />
               <span>{pickLang(lang, 'IFSC Žebříčky', 'IFSC Rankings', 'IFSC-Rangliste')}</span>
+            </button>
+            <button
+              onClick={() => setActiveMainTab('history')}
+              className={`min-h-[38px] px-3.5 py-1.5 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 ${
+                activeMainTab === 'history'
+                  ? 'bg-white dark:bg-slate-800 text-slate-950 dark:text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+              }`}
+            >
+              <CalendarIcon className="w-4 h-4 text-red-600" />
+              <span>{pickLang(lang, 'Kalendář & Grafy', 'Calendar & Progress', 'Kalender & Verlauf')}</span>
             </button>
           </div>
         </div>
@@ -878,7 +957,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                           </span>
                         </td>
                         <td className="py-3.5 px-3 sm:px-4 hidden md:table-cell font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                          {entry.splits.split2 === 0
+                          {entry.category !== 'adults_15m' || entry.splits.split2 === 0
                             ? `${entry.splits.split1.toFixed(2)}s / ${entry.splits.split3.toFixed(2)}s`
                             : `${entry.splits.split1.toFixed(2)}s / ${entry.splits.split2.toFixed(2)}s / ${entry.splits.split3.toFixed(2)}s`}
                         </td>
@@ -917,26 +996,14 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
 
               <div className="flex flex-wrap items-center gap-2">
                 {userRuns.length > 0 && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={handleExportRunsCsv}
-                      className="px-2.5 py-1 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 transition-colors font-bold flex items-center gap-1 text-[11px]"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Export CSV</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setShowClearConfirm(true)}
-                      className="px-2.5 py-1 rounded-xl bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 border border-red-500/30 transition-colors font-bold flex items-center gap-1 text-[11px]"
-                      title={pickLang(lang, 'Smazat všechny zaznamenané výkony', 'Delete all recorded runs', 'Alle gespeicherten Läufe löschen')}
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>{pickLang(lang, 'Smazat historii', 'Clear History', 'Verlauf löschen')}</span>
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    onClick={handleExportRunsCsv}
+                    className="px-2.5 py-1 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 transition-colors font-bold flex items-center gap-1 text-[11px]"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export CSV</span>
+                  </button>
                 )}
               </div>
             </div>
@@ -1129,7 +1196,7 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
 
           {/* Dynamic Monthly Calendar Connected to REAL Runs */}
           <div className="p-4 sm:p-5 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-200 dark:border-slate-800">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200 dark:border-slate-800">
               <div className="flex items-center gap-2">
                 <CalendarIcon className="w-5 h-5 text-red-600" />
                 <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
@@ -1137,8 +1204,16 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                 </h3>
               </div>
 
-              {/* Prev / Next Month Navigator */}
-              <div className="flex items-center gap-1">
+              {/* Event Button + Prev / Next Month Navigator */}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => openCalendarEventForm(selectedCalendarDate || getLocalTodayKey())}
+                  className="min-h-[34px] px-2.5 py-1 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center gap-1 shadow-sm transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{pickLang(lang, 'Událost', 'Event', 'Termin')}</span>
+                </button>
                 <button
                   type="button"
                   onClick={handlePrevMonth}
@@ -1167,6 +1242,19 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
               </div>
             </div>
 
+            {calendarSaveBanner && (
+              <div className="px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900 text-xs font-bold text-emerald-700 dark:text-emerald-300 flex items-center justify-between gap-2">
+                <span>{calendarSaveBanner}</span>
+                <button
+                  type="button"
+                  onClick={() => setCalendarSaveBanner(null)}
+                  className="text-emerald-600 hover:text-emerald-800 dark:text-emerald-400"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             {/* Days Grid */}
             <div className="grid grid-cols-7 gap-1.5 text-center text-xs">
               {(lang === 'cs'
@@ -1188,26 +1276,46 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
               {/* Days of month */}
               {calendarData.days.map((c) => {
                 const isSelected = selectedCalendarDate === c.dateKey;
+                const isToday = c.dateKey === getLocalTodayKey();
                 return (
-                  <div
+                  <button
                     key={c.dateKey}
+                    type="button"
                     onClick={() => {
-                      if (c.runs > 0) {
+                      setCalendarSaveBanner(null);
+                      if (c.runs === 0) {
+                        openCalendarEventForm(c.dateKey);
+                      } else {
                         setSelectedCalendarDate(isSelected ? null : c.dateKey);
+                        if (showCalendarEventForm) {
+                          setEventDraftDate(c.dateKey);
+                        }
                       }
                     }}
-                    className={`p-1.5 sm:p-2 rounded-xl border flex flex-col items-center justify-between min-h-[58px] transition-all cursor-pointer ${
+                    title={
+                      c.runs === 0
+                        ? pickLang(
+                            lang,
+                            'Kliknutím přidáte událost s časy',
+                            'Click to add event & times',
+                            'Klicken zum Hinzufügen'
+                          )
+                        : undefined
+                    }
+                    className={`group p-1.5 sm:p-2 rounded-xl border flex flex-col items-center justify-between min-h-[58px] transition-all cursor-pointer ${
                       isSelected
                         ? 'ring-2 ring-red-500 bg-red-100/50 dark:bg-red-950/70 border-red-500 shadow-md'
                         : c.isPB
                         ? 'bg-red-50 dark:bg-red-950/40 border-red-500 ring-1 ring-red-500/30'
                         : c.runs > 0
                         ? 'bg-slate-50 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 hover:border-slate-400'
-                        : 'bg-transparent border-transparent text-slate-400 opacity-60'
+                        : isToday
+                        ? 'bg-white/60 dark:bg-slate-900/60 border-dashed border-red-300 dark:border-red-900 text-slate-700 dark:text-slate-200 hover:border-red-500'
+                        : 'bg-transparent border-transparent text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/60 hover:border-slate-300 dark:hover:border-slate-700'
                     }`}
                   >
                     <span className="font-bold text-xs">{c.day}</span>
-                    {c.best && (
+                    {c.best ? (
                       <span
                         className={`text-[10px] font-mono font-bold mt-1 px-1 rounded ${
                           c.isPB ? 'bg-red-600 text-white' : 'text-red-500 dark:text-red-400'
@@ -1215,7 +1323,11 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                       >
                         {c.best}
                       </span>
-                    )}
+                    ) : c.runs === 0 ? (
+                      <span className="text-[11px] text-slate-300 dark:text-slate-600 opacity-0 group-hover:opacity-100 transition-opacity leading-none my-auto">
+                        +
+                      </span>
+                    ) : null}
                     {c.runs > 0 && (
                       <span className="text-[9px] text-slate-400 mt-0.5">
                         {c.runs}{' '}
@@ -1227,28 +1339,72 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                         )}
                       </span>
                     )}
-                  </div>
+                  </button>
                 );
               })}
             </div>
 
+            {showCalendarEventForm && (
+              <CalendarEventComposer
+                lang={lang}
+                initialDate={eventDraftDate}
+                initialCategory={categoryFilter === 'all' ? currentCategory : categoryFilter}
+                onClose={() => setShowCalendarEventForm(false)}
+                onSaved={({ runs: updatedRuns, savedDate, savedCategory, savedCount, climberName }) => {
+                  if (onRunsChanged) {
+                    onRunsChanged(updatedRuns);
+                  }
+                  if (categoryFilter !== 'all' && categoryFilter !== savedCategory) {
+                    setCategoryFilter(savedCategory);
+                  }
+                  const [yStr, mStr] = savedDate.split('-');
+                  const y = Number(yStr);
+                  const m = Number(mStr) - 1;
+                  if (!isNaN(y) && !isNaN(m) && m >= 0 && m <= 11) {
+                    setCalendarYear(y);
+                    setCalendarMonth(m);
+                  }
+                  setSelectedCalendarDate(savedDate);
+                  setShowCalendarEventForm(false);
+                  setCalendarSaveBanner(
+                    pickLang(
+                      lang,
+                      `✓ Uloženo ${savedCount} pokusů na ${savedDate} (${climberName})`,
+                      `✓ Saved ${savedCount} attempts for ${savedDate} (${climberName})`,
+                      `✓ ${savedCount} Versuche für ${savedDate} (${climberName}) gespeichert`
+                    )
+                  );
+                }}
+              />
+            )}
+
             {/* Selected Date Run Detail Card with Deletion */}
-            {selectedCalendarDate && (
+            {selectedCalendarDate && selectedDateRuns.length > 0 && (
               <div className="mt-4 p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-red-200 dark:border-red-900/50 space-y-3 animate-in fade-in">
-                <div className="flex items-center justify-between">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Flame className="w-4 h-4 text-red-600" />
                     <h4 className="font-bold text-sm text-slate-900 dark:text-white">
                       {pickLang(lang, 'Trénink ze dne', 'Training on', 'Training am')} {selectedCalendarDate} ({selectedDateRuns.length} {pickLang(lang, 'výlezů', 'runs', 'Läufe')})
                     </h4>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedCalendarDate(null)}
-                    className="text-xs text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 font-bold"
-                  >
-                    {pickLang(lang, 'Zavřít', 'Close', 'Schließen')}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openCalendarEventForm(selectedCalendarDate)}
+                      className="px-2.5 py-1 rounded-lg bg-red-50 dark:bg-red-950/60 text-red-600 dark:text-red-400 text-xs font-bold flex items-center gap-1 hover:bg-red-100 dark:hover:bg-red-950"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{pickLang(lang, 'Přidat pokusy', 'Add attempts', 'Hinzufügen')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCalendarDate(null)}
+                      className="text-xs text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 font-bold"
+                    >
+                      {pickLang(lang, 'Zavřít', 'Close', 'Schließen')}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="space-y-2">
@@ -1261,6 +1417,9 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                         <span className="font-mono font-black text-sm text-red-600 dark:text-red-400">
                           {run.totalTime.toFixed(3)}s
                         </span>
+                        {run.flagEmoji && (
+                          <span className="text-xs leading-none">{run.flagEmoji}</span>
+                        )}
                         {run.isPersonalBest && (
                           <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300">
                             {isFullClimbRun(run) ? 'PB' : pickLang(lang, 'PB úseku', 'Segment PB', 'Sektor-PB')}
@@ -1277,7 +1436,8 @@ export const Leaderboards: React.FC<LeaderboardsProps> = ({
                           </span>
                         )}
                         <span className="text-slate-500 font-medium">
-                          {getCategoryShort(run.routeCategory, lang)} · {run.gym}
+                          {run.climberName ? `${run.climberName} · ` : ''}
+                          {getCategoryShort(run.routeCategory, lang)} · {run.notes || run.gym}
                         </span>
                       </div>
 
